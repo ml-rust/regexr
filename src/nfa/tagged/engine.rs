@@ -32,6 +32,11 @@ impl TaggedNfaEngine {
     pub fn new(nfa: Nfa) -> Self {
         // Try to extract pattern steps for fast step-based matching
         let steps = StepExtractor::new(&nfa).extract();
+        Self::with_steps(nfa, steps)
+    }
+
+    /// Creates a new Tagged NFA engine from an NFA and pre-extracted pattern steps.
+    pub(crate) fn with_steps(nfa: Nfa, steps: Option<Vec<PatternStep>>) -> Self {
         // Create PikeVm for capture extraction and fallback
         let pike_vm = PikeVm::new(nfa);
         let pike_ctx = RwLock::new(pike_vm.create_context());
