@@ -277,7 +277,7 @@ fn utf8_width_set(cpclass: &crate::hir::CodepointClass) -> Option<Vec<usize>> {
     // touches it when the two overlap.
     let bounds = crate::nfa::utf8_automata::UTF8_WIDTH_BOUNDARIES;
     let mut widths = Vec::new();
-    for &(start, end) in &cpclass.ranges {
+    for &(start, end) in cpclass.ranges.iter() {
         for band in 0..4 {
             if start < bounds[band + 1] && end >= bounds[band] && !widths.contains(&(band + 1)) {
                 widths.push(band + 1);

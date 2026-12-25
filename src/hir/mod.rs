@@ -11,6 +11,8 @@ pub mod unicode_data;
 pub use builder::*;
 pub use prefix_opt::optimize_prefixes;
 
+use std::sync::Arc;
+
 use crate::error::Result;
 use crate::parser::Ast;
 
@@ -68,7 +70,7 @@ pub struct HirProps {
 #[derive(Debug, Clone)]
 pub struct CodepointClass {
     /// Codepoint ranges (sorted, non-overlapping). Each range is (start, end) inclusive.
-    pub ranges: Vec<(u32, u32)>,
+    pub ranges: Arc<[(u32, u32)]>,
     /// Whether this class is negated.
     pub negated: bool,
     /// Precomputed ASCII bitmap for fast lookup of codepoints 0-127.
@@ -82,7 +84,7 @@ impl CodepointClass {
     pub fn new(ranges: Vec<(u32, u32)>, negated: bool) -> Self {
         let ascii_bitmap = Self::compute_ascii_bitmap(&ranges);
         Self {
-            ranges,
+            ranges: Arc::from(ranges),
             negated,
             ascii_bitmap,
         }

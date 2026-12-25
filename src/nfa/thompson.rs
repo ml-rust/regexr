@@ -597,5 +597,33 @@ mod tests {
         assert!(nfa.state_count() >= 2);
     }
 
+    #[test]
+    fn test_bounded_unicode_class_shares_arc_ranges() {
+        let pattern = r"[\p{L}\p{N}_$]{1,60}x0";
+        let nfa = build_nfa(pattern);
+        let cp_classes: Vec<&CodepointClass> = nfa
+            .states
+            .iter()
+            .filter_map(|s| match &s.instruction {
+                Some(NfaInstruction::CodepointClass(cp, _)) => Some(cp),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(cp_classes.len(), 60);
+        let first = cp_classes[0];
+        for cp in &cp_classes[1..] {
+            assert!(
+                std::sync::Arc::ptr_eq(&first.ranges, &cp.ranges),
+                "expected all CodepointClass copies to share the same Arc range table"
+            );
+        }
+
+        let re = crate::Regex::new(pattern).unwrap();
+        assert!(re.is_match("abc_é$x0"));
+        assert!(!re.is_match("x0"));
+        assert!(!re.is_match("!x0"));
+    }
+
     use super::super::compile;
 }

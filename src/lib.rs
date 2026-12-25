@@ -201,8 +201,15 @@ impl RegexBuilder {
     /// Builds the regex with the configured options.
     pub fn build(self) -> Result<Regex> {
         let ast = parser::parse_with_nest_limit(&self.pattern, self.nest_limit)?;
-        let mut hir_result = hir::translate_with_limit(&ast, self.size_limit)?;
+        let hir_result = hir::translate_with_limit(&ast, self.size_limit)?;
+        self.build_from_hir(hir_result)
+    }
 
+    /// Builds the regex from an already parsed and translated HIR.
+    ///
+    /// This avoids parsing and translating a pattern twice when the caller
+    /// already holds its [`hir::Hir`].
+    pub fn build_from_hir(self, mut hir_result: hir::Hir) -> Result<Regex> {
         // Apply prefix optimization if enabled
         if self.optimize_prefixes {
             hir_result = hir::optimize_prefixes(hir_result);
