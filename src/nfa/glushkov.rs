@@ -372,8 +372,14 @@ impl GlushkovBuilder {
                 let last_pos = self.positions.len() - 1;
 
                 // Set follow: each position follows the previous within the literal
-                for i in first_pos..last_pos {
-                    self.follow[i] |= 1u64 << (i + 1);
+                for (i, slot) in self
+                    .follow
+                    .iter_mut()
+                    .enumerate()
+                    .take(last_pos)
+                    .skip(first_pos)
+                {
+                    *slot |= 1u64 << (i + 1);
                 }
 
                 Some(ExprInfo {
@@ -872,8 +878,14 @@ impl GlushkovWideBuilder {
                 let last_pos = self.positions.len() - 1;
 
                 // Set follow: each position follows the previous within the literal
-                for i in first_pos..last_pos {
-                    self.follow[i].set(i + 1);
+                for (i, slot) in self
+                    .follow
+                    .iter_mut()
+                    .enumerate()
+                    .take(last_pos)
+                    .skip(first_pos)
+                {
+                    slot.set(i + 1);
                 }
 
                 Some(WideExprInfo {

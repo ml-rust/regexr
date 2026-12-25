@@ -972,8 +972,8 @@ impl ShiftOrWide {
             // alongside every earlier one.
             let mut reachable = self.first;
             let active = state.complement();
-            for word_idx in 0..4 {
-                let mut word = active.parts[word_idx];
+            for (word_idx, &word) in active.parts.iter().enumerate() {
+                let mut word = word;
                 while word != 0 {
                     let pos = word_idx * 64 + word.trailing_zeros() as usize;
                     if pos < self.follow.len() {
@@ -1057,8 +1057,8 @@ impl ShiftOrWide {
                 let mut reachable = BitSet256::empty();
 
                 // Iterate over all 4 words to find active positions
-                for word_idx in 0..4 {
-                    let mut word = active.parts[word_idx];
+                for (word_idx, &word) in active.parts.iter().enumerate() {
+                    let mut word = word;
                     while word != 0 {
                         let bit_idx = word.trailing_zeros() as usize;
                         let pos = word_idx * 64 + bit_idx;
