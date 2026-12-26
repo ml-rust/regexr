@@ -537,7 +537,7 @@ impl GlushkovBuilder {
 
             HirExpr::Anchor(_) => Some(ExprInfo::empty()),
 
-            HirExpr::Lookaround(_) | HirExpr::Backref(_) => None,
+            HirExpr::Lookaround(_) | HirExpr::Backref(_) | HirExpr::BackrefFold(_) => None,
 
             // Unicode codepoint classes are not supported in Glushkov/Shift-Or
             // They use a special instruction that consumes variable-length UTF-8
@@ -570,6 +570,19 @@ impl GlushkovBuilder {
         // First copy
         let mut result = self.build_expr(expr)?;
         let mut prev_last = result.last;
+        let mut last_first = result.first;
+
+        // A body that can be empty satisfies any minimum with nothing, so the
+        // repeat is E{0,m} or E*.
+        if result.nullable {
+            return match max {
+                None => {
+                    self.connect(result.last, result.first);
+                    Some(result)
+                }
+                Some(max) => self.append_optional_copies(expr, result, max as usize - 1),
+            };
+        }
 
         // Remaining required copies
         for _ in 1..min {
@@ -586,22 +599,15 @@ impl GlushkovBuilder {
             // First stays the same (from the first copy)
             // Last becomes the current copy's last
             result.last = copy.last;
-            result.nullable = result.nullable && copy.nullable;
             prev_last = copy.last;
+            last_first = copy.first;
         }
 
         // Handle the optional/unbounded part
         match max {
             None => {
-                // E{n,} - add self-loop on the last positions
-                // The last positions should be able to transition back to themselves
-                // or to the start of another copy of the inner expression.
-                // Since we want "one or more additional matches", we add a self-loop.
-                for pos in 0..MAX_POSITIONS {
-                    if (result.last >> pos) & 1 != 0 && pos < self.follow.len() {
-                        self.follow[pos] |= result.last;
-                    }
-                }
+                // E{n,} - the last copy repeats, from its end back to its start.
+                self.connect(result.last, last_first);
                 Some(result)
             }
             Some(max_val) => {
@@ -644,17 +650,35 @@ impl GlushkovBuilder {
             return Some(ExprInfo::empty());
         }
 
-        // Build first optional copy
         let first_copy = self.build_expr(expr)?;
+        self.append_optional_copies(expr, first_copy, max - 1)
+    }
+
+    /// Adds the positions in `first` to the follow set of every one in `last`.
+    fn connect(&mut self, last: u64, first: u64) {
+        for (pos, follow) in self.follow.iter_mut().enumerate() {
+            if (last >> pos) & 1 != 0 {
+                *follow |= first;
+            }
+        }
+    }
+
+    /// Makes `first_copy` optional and follows it with `count` more optional
+    /// copies of `expr`.
+    fn append_optional_copies(
+        &mut self,
+        expr: &HirExpr,
+        first_copy: ExprInfo,
+        count: usize,
+    ) -> Option<ExprInfo> {
         let mut result = ExprInfo {
             first: first_copy.first,
             last: first_copy.last,
-            nullable: true, // Always nullable since min=0
+            nullable: true,
         };
         let mut prev_last = first_copy.last;
 
-        // Build remaining optional copies
-        for _ in 1..max {
+        for _ in 0..count {
             let copy = self.build_expr(expr)?;
 
             // Connect previous last to current first
@@ -1037,7 +1061,7 @@ impl GlushkovWideBuilder {
 
             HirExpr::Anchor(_) => Some(WideExprInfo::empty()),
 
-            HirExpr::Lookaround(_) | HirExpr::Backref(_) => None,
+            HirExpr::Lookaround(_) | HirExpr::Backref(_) | HirExpr::BackrefFold(_) => None,
 
             HirExpr::UnicodeCpClass(_) => None,
         }
@@ -1059,6 +1083,19 @@ impl GlushkovWideBuilder {
         // Build required copies
         let mut result = self.build_expr(expr)?;
         let mut prev_last = result.last;
+        let mut last_first = result.first;
+
+        // A body that can be empty satisfies any minimum with nothing, so the
+        // repeat is E{0,m} or E*.
+        if result.nullable {
+            return match max {
+                None => {
+                    self.connect(result.last, result.first);
+                    Some(result)
+                }
+                Some(max) => self.append_optional_copies(expr, result, max as usize - 1),
+            };
+        }
 
         for _ in 1..min {
             let copy = self.build_expr(expr)?;
@@ -1070,18 +1107,14 @@ impl GlushkovWideBuilder {
             }
 
             result.last = copy.last;
-            result.nullable = result.nullable && copy.nullable;
             prev_last = copy.last;
+            last_first = copy.first;
         }
 
         match max {
             None => {
-                // E{n,} - add self-loop
-                for pos in result.last.iter_ones() {
-                    if pos < self.follow.len() {
-                        self.follow[pos].union_assign(result.last);
-                    }
-                }
+                // E{n,} - the last copy repeats, from its end back to its start.
+                self.connect(result.last, last_first);
                 Some(result)
             }
             Some(max_val) => {
@@ -1119,6 +1152,26 @@ impl GlushkovWideBuilder {
         }
 
         let first_copy = self.build_expr(expr)?;
+        self.append_optional_copies(expr, first_copy, max - 1)
+    }
+
+    /// Adds the positions in `first` to the follow set of every one in `last`.
+    fn connect(&mut self, last: BitSet256, first: BitSet256) {
+        for pos in last.iter_ones() {
+            if pos < self.follow.len() {
+                self.follow[pos].union_assign(first);
+            }
+        }
+    }
+
+    /// Makes `first_copy` optional and follows it with `count` more optional
+    /// copies of `expr`.
+    fn append_optional_copies(
+        &mut self,
+        expr: &HirExpr,
+        first_copy: WideExprInfo,
+        count: usize,
+    ) -> Option<WideExprInfo> {
         let mut result = WideExprInfo {
             first: first_copy.first,
             last: first_copy.last,
@@ -1126,7 +1179,7 @@ impl GlushkovWideBuilder {
         };
         let mut prev_last = first_copy.last;
 
-        for _ in 1..max {
+        for _ in 0..count {
             let copy = self.build_expr(expr)?;
 
             for pos in prev_last.iter_ones() {

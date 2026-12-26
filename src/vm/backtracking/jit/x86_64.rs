@@ -185,7 +185,7 @@ impl<'a> BacktrackingCompiler<'a> {
             ; mov QWORD [rbp - 8], rcx
         );
 
-        let first_bytes = self.vm.first_bytes.as_deref().copied();
+        let table = self.table(*self.vm.first_bytes);
         let next_start = self.next_start;
         dynasm!(self.asm
             ; .arch x64
@@ -195,24 +195,21 @@ impl<'a> BacktrackingCompiler<'a> {
             ; mov QWORD [rbp - FRAME], rax
             ; attempt:
         );
-        if let Some(set) = first_bytes {
-            let table = self.table(set);
-            dynasm!(self.asm
-                ; .arch x64
-                ; lea rax, [=>table]
-                ; scan:
-                // A start at the end of the input reads no byte; leave it to the
-                // attempt, which is where an empty match is decided.
-                ; cmp r13, rsi
-                ; jae >scanned
-                ; movzx ecx, BYTE [rdi + r13]
-                ; cmp BYTE [rax + rcx], 0
-                ; jne >scanned
-                ; inc r13
-                ; jmp <scan
-                ; scanned:
-            );
-        }
+        dynasm!(self.asm
+            ; .arch x64
+            ; lea rax, [=>table]
+            ; scan:
+            // A start at the end of the input reads no byte; leave it to the
+            // attempt, which is where an empty match is decided.
+            ; cmp r13, rsi
+            ; jae >scanned
+            ; movzx ecx, BYTE [rdi + r13]
+            ; cmp BYTE [rax + rcx], 0
+            ; jne >scanned
+            ; inc r13
+            ; jmp <scan
+            ; scanned:
+        );
         // A failed attempt has undone what the next one could read, so only
         // group 0 is left to set.
         dynasm!(self.asm
@@ -527,6 +524,16 @@ impl<'a> BacktrackingCompiler<'a> {
             Op::NotWordBoundary => {
                 self.emit_word_sides();
                 dynasm!(self.asm ; .arch x64 ; jne =>backtrack);
+            }
+
+            Op::BackrefFold(_) | Op::LookAhead { .. } | Op::LookBehind { .. } | Op::LookEnd => {
+                return Err(Error::new(
+                    ErrorKind::Jit(
+                        "lookaround or case-insensitive backreference in backtracking JIT"
+                            .to_string(),
+                    ),
+                    "",
+                ));
             }
 
             Op::Backref(group) => {

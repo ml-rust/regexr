@@ -20,7 +20,8 @@ fn hir_uses_codepoint_class(expr: &HirExpr) -> bool {
         | HirExpr::Literal(_)
         | HirExpr::Class(_)
         | HirExpr::Anchor(_)
-        | HirExpr::Backref(_) => false,
+        | HirExpr::Backref(_)
+        | HirExpr::BackrefFold(_) => false,
     }
 }
 
@@ -55,7 +56,10 @@ fn branches_start_disjointly(branches: &[HirExpr]) -> bool {
 /// Whether an expression contains a zero-width assertion or a backreference.
 fn contains_assertion(expr: &HirExpr) -> bool {
     match expr {
-        HirExpr::Anchor(_) | HirExpr::Lookaround(_) | HirExpr::Backref(_) => true,
+        HirExpr::Anchor(_)
+        | HirExpr::Lookaround(_)
+        | HirExpr::Backref(_)
+        | HirExpr::BackrefFold(_) => true,
         HirExpr::Concat(exprs) | HirExpr::Alt(exprs) => exprs.iter().any(contains_assertion),
         HirExpr::Repeat(r) => contains_assertion(&r.expr),
         HirExpr::Capture(c) => contains_assertion(&c.expr),
@@ -169,7 +173,8 @@ pub fn hir_has_alternation(expr: &HirExpr) -> bool {
         | HirExpr::Class(_)
         | HirExpr::UnicodeCpClass(_)
         | HirExpr::Anchor(_)
-        | HirExpr::Backref(_) => false,
+        | HirExpr::Backref(_)
+        | HirExpr::BackrefFold(_) => false,
     }
 }
 

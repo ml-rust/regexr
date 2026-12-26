@@ -218,7 +218,11 @@ impl HirTranslator {
             Expr::Backref(n) => {
                 self.props.has_backrefs = true;
                 self.max_backref = self.max_backref.max(*n);
-                Ok(HirExpr::Backref(*n))
+                Ok(if self.flags.case_insensitive {
+                    HirExpr::BackrefFold(*n)
+                } else {
+                    HirExpr::Backref(*n)
+                })
             }
 
             Expr::UnicodeProperty { name, negated } => {
@@ -405,8 +409,20 @@ impl HirTranslator {
 
     /// Translates a Unicode property to HIR.
     fn translate_unicode_property(&mut self, name: &str, negated: bool) -> Result<HirExpr> {
-        let ranges = unicode_data::get_property(name)
+        let mut ranges = unicode_data::get_property(name)
             .ok_or_else(|| Error::new(ErrorKind::UnknownUnicodeProperty(name.to_string()), name))?;
+
+        // Under `(?i)` a letter of one case stands for a letter of any case, as
+        // in PCRE and Perl. No other property depends on case.
+        let cased: Vec<(u32, u32)>;
+        let letters =
+            ["Lu", "Ll", "Lt"].map(|case| unicode_data::get_property(case).unwrap_or(&[]));
+        if self.flags.case_insensitive && letters.contains(&ranges) {
+            let mut all = letters.concat();
+            all.sort_unstable();
+            cased = merge_codepoint_ranges(all);
+            ranges = &cased;
+        }
 
         // Unicode properties with many code points cause DFA state explosion.
         // Use CodepointClass for large properties to avoid expanding UTF-8 automata.
@@ -571,11 +587,6 @@ impl HirTranslator {
             let mut out = class.ranges.clone();
             for r in &class.ranges {
                 let (s, e) = (r.start as u32, r.end as u32);
-                // Skip very large ranges (already broad; folding adds nothing useful
-                // and would be expensive to enumerate).
-                if e.saturating_sub(s) >= 0x1000 {
-                    continue;
-                }
                 // Rather than walking every codepoint in [s, e] and calling
                 // `case_fold_equivalents` on each (O(range size)), binary-search
                 // the sub-range of codepoints that actually participate in
@@ -1308,7 +1319,7 @@ fn expanded_size(expr: &HirExpr) -> u32 {
         // 1 state: `nfa::thompson::build_anchor`.
         HirExpr::Anchor(_) => 1,
         // 2 states: `nfa::thompson::build_backref`.
-        HirExpr::Backref(_) => 2,
+        HirExpr::Backref(_) | HirExpr::BackrefFold(_) => 2,
         HirExpr::Class(_) | HirExpr::UnicodeCpClass(_) => 1,
         HirExpr::Literal(bytes) => u32::try_from(bytes.len()).unwrap_or(u32::MAX),
         HirExpr::Concat(exprs) | HirExpr::Alt(exprs) => exprs
@@ -1399,7 +1410,8 @@ mod tests {
             | HirExpr::Literal(_)
             | HirExpr::Class(_)
             | HirExpr::Anchor(_)
-            | HirExpr::Backref(_) => false,
+            | HirExpr::Backref(_)
+            | HirExpr::BackrefFold(_) => false,
         }
     }
 

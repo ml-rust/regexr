@@ -1747,6 +1747,15 @@ impl TaggedNfaJitCompiler {
         Ok(offset)
     }
 
+    /// Puts back the groups an alternation saved on the stack, leaving them there.
+    fn emit_restore_groups(&mut self, groups: &[u32]) {
+        for (pushed, group) in groups.iter().rev().enumerate() {
+            let offset = group * 16;
+            let from = pushed as u32 * 16;
+            dynasm!(self.asm ; .arch aarch64 ; ldr x0, [sp, from] ; ldr x1, [sp, from + 8] ; str x0, [x23, offset] ; str x1, [x23, offset + 8]);
+        }
+    }
+
     fn emit_capture_step(
         &mut self,
         step: &PatternStep,
@@ -1791,6 +1800,12 @@ impl TaggedNfaJitCompiler {
                 let success = self.asm.new_dynamic_label();
                 let alt_fail = self.asm.new_dynamic_label();
                 dynasm!(self.asm ; .arch aarch64 ; str x22, [sp, -16]!);
+                let groups = super::helpers::groups_in_branches(alts);
+                for group in &groups {
+                    let offset = group * 16;
+                    dynasm!(self.asm ; .arch aarch64 ; ldr x0, [x23, offset] ; ldr x1, [x23, offset + 8] ; stp x0, x1, [sp, -16]!);
+                }
+                let saved = groups.len() as u32 * 16;
                 for (ai, alt_steps) in alts.iter().enumerate() {
                     let is_last = ai == alts.len() - 1;
                     let try_next = if is_last {
@@ -1801,12 +1816,15 @@ impl TaggedNfaJitCompiler {
                     for s in alt_steps {
                         self.emit_capture_step(s, try_next, _num_slots)?;
                     }
-                    dynasm!(self.asm ; .arch aarch64 ; add sp, sp, 16 ; b =>success);
+                    dynasm!(self.asm ; .arch aarch64 ; add sp, sp, saved + 16 ; b =>success);
                     if !is_last {
-                        dynasm!(self.asm ; .arch aarch64 ; =>try_next ; ldr x22, [sp]);
+                        dynasm!(self.asm ; .arch aarch64 ; =>try_next ; ldr x22, [sp, saved]);
+                        self.emit_restore_groups(&groups);
                     }
                 }
-                dynasm!(self.asm ; .arch aarch64 ; =>alt_fail ; add sp, sp, 16 ; b =>fail_label);
+                dynasm!(self.asm ; .arch aarch64 ; =>alt_fail);
+                self.emit_restore_groups(&groups);
+                dynasm!(self.asm ; .arch aarch64 ; add sp, sp, saved + 16 ; b =>fail_label);
                 dynasm!(self.asm ; .arch aarch64 ; =>success);
             }
             PatternStep::CodepointClass(cp, _) => {

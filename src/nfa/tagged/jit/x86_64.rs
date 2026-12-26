@@ -4830,6 +4830,21 @@ impl TaggedNfaJitCompiler {
         Ok(offset)
     }
 
+    /// Puts back the groups an alternation saved on the stack, leaving them there.
+    fn emit_restore_groups(&mut self, groups: &[u32]) {
+        for (pushed, group) in groups.iter().rev().enumerate() {
+            let offset = (*group as i32) * 16;
+            let from = pushed as i32 * 16;
+            dynasm!(self.asm
+                ; .arch x64
+                ; mov rax, [rsp + from]
+                ; mov [r15 + offset + 8], rax
+                ; mov rax, [rsp + from + 8]
+                ; mov [r15 + offset], rax
+            );
+        }
+    }
+
     /// Emits code for a single pattern step with capture handling.
     fn emit_capture_step(
         &mut self,
@@ -4939,6 +4954,16 @@ impl TaggedNfaJitCompiler {
                     ; .arch x64
                     ; push r14    // Save position on stack
                 );
+                let groups = super::helpers::groups_in_branches(alternatives);
+                for group in &groups {
+                    let offset = (*group as i32) * 16;
+                    dynasm!(self.asm
+                        ; .arch x64
+                        ; push QWORD [r15 + offset]
+                        ; push QWORD [r15 + offset + 8]
+                    );
+                }
+                let saved = groups.len() as i32 * 16;
 
                 for (alt_idx, alt_steps) in alternatives.iter().enumerate() {
                     let is_last = alt_idx == alternatives.len() - 1;
@@ -4954,7 +4979,7 @@ impl TaggedNfaJitCompiler {
 
                     dynasm!(self.asm
                         ; .arch x64
-                        ; add rsp, 8    // Clean up saved position
+                        ; add rsp, saved + 8    // Clean up saved position and groups
                         ; jmp =>alt_success
                     );
 
@@ -4962,8 +4987,9 @@ impl TaggedNfaJitCompiler {
                         dynasm!(self.asm
                             ; .arch x64
                             ; =>try_next_alt
-                            ; mov r14, [rsp]    // Restore position from stack
+                            ; mov r14, [rsp + saved]    // Restore position from stack
                         );
+                        self.emit_restore_groups(&groups);
                     }
                 }
 
@@ -4971,7 +4997,11 @@ impl TaggedNfaJitCompiler {
                 dynasm!(self.asm
                     ; .arch x64
                     ; =>alt_fail
-                    ; add rsp, 8    // Clean up saved position
+                );
+                self.emit_restore_groups(&groups);
+                dynasm!(self.asm
+                    ; .arch x64
+                    ; add rsp, saved + 8    // Clean up saved position and groups
                     ; jmp =>fail_label
                 );
 

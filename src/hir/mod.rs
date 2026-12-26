@@ -201,6 +201,8 @@ pub enum HirExpr {
     Lookaround(Box<HirLookaround>),
     /// Backreference.
     Backref(u32),
+    /// Backreference under `(?i)`: matches the group's text in any case.
+    BackrefFold(u32),
 }
 
 /// A byte class - set of byte ranges.
@@ -320,7 +322,8 @@ pub fn translate_with_limit(ast: &Ast, limit: u32) -> Result<Hir> {
 /// a body that matches empty can re-enter at a position it never advances past.
 pub fn matches_empty(expr: &HirExpr) -> bool {
     match expr {
-        HirExpr::Empty | HirExpr::Anchor(_) | HirExpr::Lookaround(_) | HirExpr::Backref(_) => true,
+        HirExpr::Empty | HirExpr::Anchor(_) | HirExpr::Lookaround(_) => true,
+        HirExpr::Backref(_) | HirExpr::BackrefFold(_) => true,
         HirExpr::Literal(bytes) => bytes.is_empty(),
         HirExpr::Class(_) | HirExpr::UnicodeCpClass(_) => false,
         HirExpr::Concat(exprs) => exprs.iter().all(matches_empty),
@@ -343,7 +346,8 @@ pub fn has_unbounded_nullable_repeat(expr: &HirExpr) -> bool {
         | HirExpr::Class(_)
         | HirExpr::UnicodeCpClass(_)
         | HirExpr::Anchor(_)
-        | HirExpr::Backref(_) => false,
+        | HirExpr::Backref(_)
+        | HirExpr::BackrefFold(_) => false,
         HirExpr::Concat(exprs) | HirExpr::Alt(exprs) => {
             exprs.iter().any(has_unbounded_nullable_repeat)
         }
@@ -364,7 +368,8 @@ pub fn compute_capture_count(expr: &HirExpr) -> u32 {
         | HirExpr::Class(_)
         | HirExpr::UnicodeCpClass(_)
         | HirExpr::Anchor(_)
-        | HirExpr::Backref(_) => 0,
+        | HirExpr::Backref(_)
+        | HirExpr::BackrefFold(_) => 0,
         HirExpr::Concat(exprs) | HirExpr::Alt(exprs) => {
             exprs.iter().map(compute_capture_count).max().unwrap_or(0)
         }

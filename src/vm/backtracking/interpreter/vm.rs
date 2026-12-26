@@ -4,7 +4,8 @@
 //! for efficient execution. Unlike tree-walking interpreters, this compiles HIR
 //! to a flat bytecode representation first, then executes with minimal overhead.
 
-use crate::hir::{CodepointClass, Hir, HirAnchor, HirExpr};
+use crate::hir::unicode_data::simple_case_fold;
+use crate::hir::{CodepointClass, Hir, HirAnchor, HirExpr, HirLookaroundKind};
 use crate::literal::ByteSet;
 use crate::nfa::{ByteClass, ByteRange};
 
@@ -28,13 +29,13 @@ pub struct BacktrackingVm {
     cp_classes: Vec<CodepointClass>,
     /// How many progress registers [`Op::MarkPos`] can address.
     pub(in super::super) progress_regs: usize,
-    /// Bytes a match can begin with, when the pattern pins them down.
+    /// Bytes a match can begin with.
     ///
     /// Every start position costs a full attempt — the slot reset plus entering
     /// the bytecode — so a search over text that mostly does not match spends
     /// nearly all of it on positions the first element rejects outright. This
     /// skips them with one indexed load.
-    pub(in super::super) first_bytes: Option<Box<ByteSet>>,
+    pub(in super::super) first_bytes: Box<ByteSet>,
 }
 
 impl BacktrackingVm {
@@ -51,7 +52,7 @@ impl BacktrackingVm {
             byte_classes: compiler.byte_classes,
             cp_classes: compiler.cp_classes,
             progress_regs: compiler.progress_regs as usize,
-            first_bytes: crate::literal::first_byte_set(hir).map(Box::new),
+            first_bytes: Box::new(start_bytes(hir)),
         }
     }
 
@@ -157,15 +158,9 @@ impl BacktrackingVm {
     /// empty match belongs there is the attempt's decision.
     #[inline]
     fn skip_to_viable_start(&self, input: &[u8], from: usize) -> usize {
-        let Some(ref first_bytes) = self.first_bytes else {
-            return from;
-        };
         let mut pos = from;
         while let Some(&byte) = input.get(pos) {
-            if first_bytes
-                .get(byte as usize)
-                .is_none_or(|member| *member != 0)
-            {
+            if self.first_bytes[byte as usize] != 0 {
                 break;
             }
             pos += 1;
@@ -202,19 +197,35 @@ impl BacktrackingVm {
         budget: &mut u64,
         scratch: &mut Scratch,
     ) -> Result<bool, BudgetExhausted> {
-        let Scratch { trail, progress } = scratch;
-        trail.clear();
-        progress.fill(usize::MAX);
-
-        let mut pc = 0u32;
-        let mut pos = start;
-        // Where the innermost `RunScan` run began, restored by `Trail::pop`.
-        let mut run_start = 0usize;
+        scratch.trail.clear();
+        scratch.progress.fill(usize::MAX);
 
         // Set group 0 start
         slots[0] = start as i32;
+        self.run(input, 0, start, None, slots, budget, scratch)
+    }
+
+    /// Runs the instructions from `pc` at `pos` until [`Op::Match`], or until
+    /// the [`Op::LookEnd`] of the lookaround they belong to.
+    ///
+    /// `until` is where a lookbehind's text has to end. Only choice points above
+    /// `scratch.trail.floor` are resumed.
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        &self,
+        input: &[u8],
+        mut pc: u32,
+        mut pos: usize,
+        until: Option<usize>,
+        slots: &mut [i32],
+        budget: &mut u64,
+        scratch: &mut Scratch,
+    ) -> Result<bool, BudgetExhausted> {
+        // Where the innermost `RunScan` run began, restored by `Trail::pop`.
+        let mut run_start = 0usize;
 
         loop {
+            let Scratch { trail, progress } = &mut *scratch;
             if pc as usize >= self.code.len() {
                 return Ok(false);
             }
@@ -508,8 +519,125 @@ impl BacktrackingVm {
                         return Ok(false);
                     }
                 }
+
+                Op::BackrefFold(group) => {
+                    let idx = group as usize;
+                    let (s, e) = (slots[idx * 2], slots[idx * 2 + 1]);
+                    let len = if s >= 0 && e >= 0 {
+                        folded_prefix_len(&input[pos..], &input[s as usize..e as usize])
+                    } else {
+                        None
+                    };
+                    if let Some(len) = len {
+                        pos += len;
+                        pc += 1;
+                    } else if !trail.pop(&mut pc, &mut pos, &mut run_start, slots, progress) {
+                        return Ok(false);
+                    }
+                }
+
+                Op::LookAhead { negative, end } => {
+                    let found = self.look(
+                        input,
+                        pc + 1,
+                        pos..=pos,
+                        None,
+                        negative,
+                        slots,
+                        budget,
+                        scratch,
+                    )?;
+                    if found != negative {
+                        pc = end;
+                    } else if !scratch.pop(&mut pc, &mut pos, &mut run_start, slots) {
+                        return Ok(false);
+                    }
+                }
+
+                Op::LookBehind {
+                    negative,
+                    reach,
+                    end,
+                } => {
+                    let from = match reach {
+                        u32::MAX => 0,
+                        reach => pos.saturating_sub(reach as usize),
+                    };
+                    let found = self.look(
+                        input,
+                        pc + 1,
+                        from..=pos,
+                        Some(pos),
+                        negative,
+                        slots,
+                        budget,
+                        scratch,
+                    )?;
+                    if found != negative {
+                        pc = end;
+                    } else if !scratch.pop(&mut pc, &mut pos, &mut run_start, slots) {
+                        return Ok(false);
+                    }
+                }
+
+                Op::LookEnd => {
+                    if until.is_none_or(|end| pos == end) {
+                        return Ok(true);
+                    }
+                    if !trail.pop(&mut pc, &mut pos, &mut run_start, slots, progress) {
+                        return Ok(false);
+                    }
+                }
             }
         }
+    }
+
+    /// Whether the lookaround whose instructions begin at `pc` finds its text,
+    /// trying `starts` nearest the end first.
+    ///
+    /// Leaves its groups set when it does and `undo` is false. Either way none
+    /// of its choice points survive: a lookaround is decided once.
+    #[allow(clippy::too_many_arguments)]
+    fn look(
+        &self,
+        input: &[u8],
+        pc: u32,
+        starts: std::ops::RangeInclusive<usize>,
+        until: Option<usize>,
+        undo: bool,
+        slots: &mut [i32],
+        budget: &mut u64,
+        scratch: &mut Scratch,
+    ) -> Result<bool, BudgetExhausted> {
+        let outer = scratch.trail.floor;
+        let mut found = false;
+        for start in starts.rev() {
+            if !crate::nfa::is_utf8_boundary(input, start) {
+                continue;
+            }
+            if *budget == 0 {
+                return Err(BudgetExhausted);
+            }
+            *budget -= 1;
+            // A choice point nothing resumes: it is what the writes made in
+            // here are recorded against.
+            scratch.trail.push(pc, start, self.progress_regs);
+            let barrier = scratch.trail.stack.len();
+            scratch.trail.floor = barrier;
+            found = self.run(input, pc, start, until, slots, budget, scratch)?;
+            scratch.trail.floor = outer;
+            if found && !undo {
+                scratch.trail.keep_writes(barrier - 1);
+            } else {
+                while scratch.trail.stack.len() >= barrier {
+                    scratch.pop(&mut 0, &mut 0, &mut 0, slots);
+                }
+            }
+            if found {
+                break;
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -529,6 +657,18 @@ impl Scratch {
             trail: Trail::new(progress_regs),
             progress: vec![usize::MAX; progress_regs],
         }
+    }
+
+    /// [`Trail::pop`] for code that does not hold the two parts apart.
+    fn pop(
+        &mut self,
+        pc: &mut u32,
+        pos: &mut usize,
+        run_start: &mut usize,
+        slots: &mut [i32],
+    ) -> bool {
+        self.trail
+            .pop(pc, pos, run_start, slots, &mut self.progress)
     }
 }
 
@@ -550,6 +690,9 @@ struct Trail {
     regs: Vec<(u32, usize)>,
     /// Where each choice point's run of `regs` begins.
     reg_frames: Vec<usize>,
+    /// How many choice points belong to whatever surrounds the lookaround being
+    /// evaluated, and are not its to resume.
+    floor: usize,
 }
 
 impl Trail {
@@ -567,6 +710,7 @@ impl Trail {
             slot_frames: Vec::with_capacity(32),
             regs,
             reg_frames,
+            floor: 0,
         }
     }
 
@@ -576,6 +720,15 @@ impl Trail {
         self.slot_frames.clear();
         self.regs.clear();
         self.reg_frames.clear();
+        self.floor = 0;
+    }
+
+    /// Drops every choice point past the first `count`, leaving what was written
+    /// since as it is. The one before them now restores those writes.
+    fn keep_writes(&mut self, count: usize) {
+        self.stack.truncate(count);
+        self.slot_frames.truncate(count);
+        self.reg_frames.truncate(count);
     }
 
     /// Records a choice point resuming at `pc` with the input at `pos`.
@@ -630,6 +783,9 @@ impl Trail {
         slots: &mut [i32],
         progress: &mut [usize],
     ) -> bool {
+        if self.stack.len() <= self.floor {
+            return false;
+        }
         let Some((saved_pc, saved_pos, saved_start)) = self.stack.pop() else {
             return false;
         };
@@ -650,10 +806,25 @@ impl Trail {
     }
 }
 
+/// How many bytes at the front of `text` spell `needle` in some mix of cases.
+fn folded_prefix_len(text: &[u8], mut needle: &[u8]) -> Option<usize> {
+    let mut len = 0;
+    while !needle.is_empty() {
+        let (want, want_len) = decode_utf8(needle)?;
+        let (got, got_len) = decode_utf8(&text[len..])?;
+        if simple_case_fold(want) != simple_case_fold(got) {
+            return None;
+        }
+        needle = &needle[want_len..];
+        len += got_len;
+    }
+    Some(len)
+}
+
 /// Whether `expr` contains a backreference to `group`.
 fn has_backref_to(expr: &HirExpr, group: u32) -> bool {
     match expr {
-        HirExpr::Backref(to) => *to == group,
+        HirExpr::Backref(to) | HirExpr::BackrefFold(to) => *to == group,
         HirExpr::Concat(parts) | HirExpr::Alt(parts) => {
             parts.iter().any(|part| has_backref_to(part, group))
         }
@@ -666,6 +837,37 @@ fn has_backref_to(expr: &HirExpr, group: u32) -> bool {
         | HirExpr::UnicodeCpClass(_)
         | HirExpr::Anchor(_) => false,
     }
+}
+
+/// The most bytes `expr` can match, or `None` when that has no bound.
+fn max_len(expr: &HirExpr) -> Option<u32> {
+    match expr {
+        HirExpr::Empty | HirExpr::Anchor(_) | HirExpr::Lookaround(_) => Some(0),
+        HirExpr::Literal(bytes) => u32::try_from(bytes.len()).ok(),
+        HirExpr::Class(_) => Some(1),
+        HirExpr::UnicodeCpClass(_) => Some(4),
+        HirExpr::Backref(_) | HirExpr::BackrefFold(_) => None,
+        HirExpr::Concat(parts) => parts
+            .iter()
+            .try_fold(0u32, |total, part| total.checked_add(max_len(part)?)),
+        HirExpr::Alt(alts) => alts
+            .iter()
+            .try_fold(0u32, |longest, alt| Some(longest.max(max_len(alt)?))),
+        HirExpr::Repeat(rep) => match max_len(&rep.expr)? {
+            0 => Some(0),
+            len => len.checked_mul(rep.max?),
+        },
+        HirExpr::Capture(cap) => max_len(&cap.expr),
+    }
+}
+
+/// The bytes a match of `hir` can begin with.
+///
+/// Never a UTF-8 continuation byte: a match does not start inside a character.
+fn start_bytes(hir: &Hir) -> ByteSet {
+    let mut set = crate::literal::first_byte_set(hir).unwrap_or([1; 256]);
+    set[0x80..0xC0].fill(0);
+    set
 }
 
 /// Compiler from HIR to bytecode.
@@ -995,6 +1197,10 @@ impl Compiler {
                 self.emit(Op::Backref(*group));
             }
 
+            HirExpr::BackrefFold(group) => {
+                self.emit(Op::BackrefFold(*group));
+            }
+
             HirExpr::Anchor(anchor) => match anchor {
                 HirAnchor::Start => {
                     self.emit(Op::StartAnchor);
@@ -1016,8 +1222,33 @@ impl Compiler {
                 }
             },
 
-            HirExpr::Lookaround(_) => {
-                // Not supported in this VM
+            HirExpr::Lookaround(look) => {
+                let look_pc = self.pc();
+                self.emit(Op::Fail); // Placeholder
+                self.compile(&look.expr);
+                self.emit(Op::LookEnd);
+                let end = self.pc();
+                let reach = max_len(&look.expr).unwrap_or(u32::MAX);
+                self.code[look_pc as usize] = match look.kind {
+                    HirLookaroundKind::PositiveLookahead => Op::LookAhead {
+                        negative: false,
+                        end,
+                    },
+                    HirLookaroundKind::NegativeLookahead => Op::LookAhead {
+                        negative: true,
+                        end,
+                    },
+                    HirLookaroundKind::PositiveLookbehind => Op::LookBehind {
+                        negative: false,
+                        reach,
+                        end,
+                    },
+                    HirLookaroundKind::NegativeLookbehind => Op::LookBehind {
+                        negative: true,
+                        reach,
+                        end,
+                    },
+                };
             }
         }
     }

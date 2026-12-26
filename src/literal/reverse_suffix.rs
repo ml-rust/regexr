@@ -283,7 +283,8 @@ fn count_lookarounds(expr: &HirExpr) -> usize {
         | HirExpr::Class(_)
         | HirExpr::UnicodeCpClass(_)
         | HirExpr::Anchor(_)
-        | HirExpr::Backref(_) => 0,
+        | HirExpr::Backref(_)
+        | HirExpr::BackrefFold(_) => 0,
         HirExpr::Concat(exprs) | HirExpr::Alt(exprs) => exprs.iter().map(count_lookarounds).sum(),
         HirExpr::Repeat(rep) => count_lookarounds(&rep.expr),
         HirExpr::Capture(cap) => count_lookarounds(&cap.expr),

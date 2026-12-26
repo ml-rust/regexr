@@ -103,6 +103,23 @@ pub enum Op {
     NotWordBoundary,
     /// Backreference to group N.
     Backref(u32),
+    /// Backreference to group N in any case. Letters pair up by simple case
+    /// folding, so the two texts can differ in length.
+    BackrefFold(u32),
+    /// Lookahead: run the instructions up to [`Op::LookEnd`] from here, then go
+    /// on at `end` from the same position. Groups set inside a positive one stay
+    /// set; its choice points are dropped.
+    LookAhead { negative: bool, end: u32 },
+    /// Lookbehind: like [`Op::LookAhead`], but the instructions must match text
+    /// that ends here, starting at most `reach` bytes back ([`u32::MAX`] when
+    /// that has no bound).
+    LookBehind {
+        negative: bool,
+        reach: u32,
+        end: u32,
+    },
+    /// The end of a lookaround's own instructions.
+    LookEnd,
     /// Record the current position in progress register N, on entry to a
     /// repetition body.
     MarkPos(u32),

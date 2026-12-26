@@ -1130,23 +1130,12 @@ impl<'a> StepExtractor<'a> {
                 let eps0 = state.epsilon[0];
                 let eps1 = state.epsilon[1];
 
-                // Check for greedy loop: if one epsilon leads to an already-visited state,
-                // and we have a CodepointClass step, this is a greedy plus/star pattern
-                let eps0_visited = visited[eps0 as usize];
-                let eps1_visited = visited[eps1 as usize];
-
-                if eps0_visited && !eps1_visited {
-                    // eps0 is the back-edge of a greedy loop, eps1 is the exit
-                    // Continue with the exit branch
-                    visited[current as usize] = true;
-                    current = eps1;
-                    continue;
-                }
-                if eps1_visited && !eps0_visited {
-                    // eps1 is the back-edge of a greedy loop, eps0 is the exit
-                    visited[current as usize] = true;
-                    current = eps0;
-                    continue;
+                // `visited` holds the states on the way here, so an epsilon into
+                // it is the back edge of a loop none of the arms above emitted a
+                // repetition for. Walking on past it would match one iteration
+                // where the pattern allows any number.
+                if visited[eps0 as usize] || visited[eps1 as usize] {
+                    return None;
                 }
 
                 // Not a greedy star, treat as alternation
