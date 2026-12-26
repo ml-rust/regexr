@@ -23,6 +23,7 @@
 //! hundred, run it on a thread with a stack sized for the pattern. The
 //! production engines have no such requirement.
 
+use crate::hir::unicode_data::simple_case_fold;
 use crate::hir::{HirAnchor, HirExpr, HirLookaroundKind};
 
 /// Spans of every capture group of a match, indexed by group number; index 0 is
@@ -145,19 +146,26 @@ impl<'a> Matcher<'a> {
             }
 
             HirExpr::Lookaround(l) => {
+                // The groups as the inner match left them.
+                let mut inside = caps.clone();
                 let matched = match l.kind {
                     HirLookaroundKind::PositiveLookahead | HirLookaroundKind::NegativeLookahead => {
                         let mut probe = caps.clone();
-                        self.m(&l.expr, pos, &mut probe, &mut |p, _| Some(p))
-                            .is_some()
+                        self.m(&l.expr, pos, &mut probe, &mut |p, caps| {
+                            inside.clone_from(caps);
+                            Some(p)
+                        })
+                        .is_some()
                     }
                     HirLookaroundKind::PositiveLookbehind
                     | HirLookaroundKind::NegativeLookbehind => {
-                        // Some start s <= pos where expr matches exactly s..pos.
-                        (0..=pos).any(|s| {
+                        // The nearest start s <= pos where expr matches exactly
+                        // s..pos.
+                        (0..=pos).rev().any(|s| {
                             let mut probe = caps.clone();
-                            self.m(&l.expr, s, &mut probe, &mut |p, _| {
+                            self.m(&l.expr, s, &mut probe, &mut |p, caps| {
                                 if p == pos {
+                                    inside.clone_from(caps);
                                     Some(p)
                                 } else {
                                     None
@@ -171,27 +179,45 @@ impl<'a> Matcher<'a> {
                     l.kind,
                     HirLookaroundKind::PositiveLookahead | HirLookaroundKind::PositiveLookbehind
                 );
-                if matched == positive {
+                if matched && positive {
+                    // A positive lookaround keeps the groups it set.
+                    let outer = std::mem::replace(caps, inside);
+                    let found = k(pos, caps);
+                    if found.is_none() {
+                        *caps = outer;
+                    }
+                    found
+                } else if matched == positive {
                     k(pos, caps)
                 } else {
                     None
                 }
             }
 
+            // A backreference to a group that is not set matches nothing.
             HirExpr::Backref(idx) => {
-                let span = caps.get(*idx as usize).copied().flatten();
-                match span {
-                    // Unset group: a backref to it matches the empty string.
-                    None => k(pos, caps),
-                    Some((s, e)) => {
-                        let needle = &self.input[s..e];
-                        if self.input[pos..].starts_with(needle) {
-                            k(pos + needle.len(), caps)
-                        } else {
-                            None
-                        }
-                    }
+                let (s, e) = caps.get(*idx as usize).copied().flatten()?;
+                let needle = &self.input[s..e];
+                if self.input[pos..].starts_with(needle) {
+                    k(pos + needle.len(), caps)
+                } else {
+                    None
                 }
+            }
+
+            HirExpr::BackrefFold(idx) => {
+                let (s, e) = caps.get(*idx as usize).copied().flatten()?;
+                let (mut from, mut at) = (s, pos);
+                while from < e {
+                    let (want, want_len) = decode_utf8(&self.input[from..e])?;
+                    let (got, got_len) = decode_utf8(&self.input[at..])?;
+                    if simple_case_fold(want) != simple_case_fold(got) {
+                        return None;
+                    }
+                    from += want_len;
+                    at += got_len;
+                }
+                k(at, caps)
             }
         }
     }

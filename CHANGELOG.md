@@ -6,12 +6,25 @@ Each release must have a non-empty section here before it can be tagged — `.gi
 
 ## [Unreleased]
 
+### Breaking
+
+- `HirExpr` has a new variant, `BackrefFold`, for a backreference under `(?i)`; an exhaustive `match` on it needs one more arm.
+
 ### Fixed
 
 - With the JIT enabled, a backreference inside its own group read outside the input and could crash the process: `(\1).` on an empty text.
 - With the JIT enabled, a backreference pattern with alternatives or nested repeats found matches that are not there and missed real ones: `((a|ab)c|abcd)\1` found nothing in `abcdabcd`.
+- `{2,}` and up on anything longer than one byte stopped at its minimum: `(?:ab){2,}` found two matches in `abababab`.
+- A bounded repeat of something that can match empty could start too late: `(?:a?){2,}b` missed the first `a` of `aaab`.
+- A repeated group or class around Unicode letters matched one letter at a time: `(\p{L})*` on `abc` found `a`.
+- A backreference and a lookaround in one pattern now work together: `(\w)(?!.*\1)` matched repeated letters, and `(a)(?=\1)` matched nothing.
+- `captures` reports the groups set inside a lookahead or lookbehind.
+- With the JIT enabled, `(\p{N}){1,3}` reported an empty span for its group.
+- `(?i)` now applies to backreferences, to `\p{Lu}`, `\p{Ll}` and `\p{Lt}`, and to classes with a range of 4096 characters or more.
+- `captures` of a backreference pattern no longer starts a match inside a character.
 - A backreference inside its own group now means the group's previous iteration, as in PCRE, instead of panicking or matching a partial span.
 - A bounded repeat of a repeat, like `(?:a?){0,20}`, no longer tries the same attempt once per copy on the backtracking engine.
+- Debug builds no longer print to standard error.
 
 ### Changed
 

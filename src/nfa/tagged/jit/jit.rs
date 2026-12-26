@@ -154,34 +154,8 @@ impl TaggedNfaJit {
     pub fn find(&self, input: &[u8]) -> Option<(usize, usize)> {
         // Fast path: if find_fn doesn't need context, skip all context setup
         if !self.find_needs_ctx {
-            // Debug timing to isolate JIT call overhead
-            #[cfg(debug_assertions)]
-            static CALL_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            #[cfg(debug_assertions)]
-            static TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-            #[cfg(debug_assertions)]
-            let t0 = std::time::Instant::now();
-
             let result =
                 unsafe { (self.find_fn)(input.as_ptr(), input.len(), std::ptr::null_mut()) };
-
-            #[cfg(debug_assertions)]
-            {
-                let ns = t0.elapsed().as_nanos() as u64;
-                TOTAL_NS.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
-                let count = CALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                #[allow(clippy::manual_is_multiple_of)]
-                if count % 10000 == 0 {
-                    let total = TOTAL_NS.load(std::sync::atomic::Ordering::Relaxed);
-                    eprintln!(
-                        "[DEBUG] JIT fn call: {} calls, {}ns total, {}ns/call avg",
-                        count,
-                        total,
-                        total / count
-                    );
-                }
-            }
 
             // Check for interpreter fallback (happens for standalone lookahead patterns)
             if result == JIT_USE_INTERPRETER {

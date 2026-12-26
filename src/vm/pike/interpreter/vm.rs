@@ -105,22 +105,27 @@ impl PikeVm {
     /// `a*`, `a.*b` or backreference — the scan is the whole prefix, which is
     /// what the assertion actually requires.
     pub fn matches_ending_at(&self, input: &[u8], end: usize) -> bool {
+        self.captures_ending_at(input, end).is_some()
+    }
+
+    /// The groups of the match [`PikeVm::matches_ending_at`] reports.
+    fn captures_ending_at(&self, input: &[u8], end: usize) -> Option<Vec<Option<(usize, usize)>>> {
         if end > input.len() {
-            return false;
+            return None;
         }
         let earliest = self
             .nfa
             .max_match_len
             .map_or(0, |max| end.saturating_sub(max));
         let mut ctx = self.create_context();
-        (earliest..=end).rev().any(|start| {
-            crate::nfa::is_utf8_boundary(input, start)
-                && self.run_ending_at(input, &mut ctx, start, end)
-        })
+        (earliest..=end)
+            .rev()
+            .filter(|&start| crate::nfa::is_utf8_boundary(input, start))
+            .find_map(|start| self.run_ending_at(input, &mut ctx, start, end))
     }
 
-    /// Anchored simulation that reports whether some path from `start` reaches a
-    /// match state exactly at `end`.
+    /// Anchored simulation that reports the groups of the preferred path from
+    /// `start` that reaches a match state exactly at `end`, if any does.
     ///
     /// Unlike [`PikeVm::run`] this keeps every thread alive past a match: `run`
     /// drops threads of lower priority than a match because leftmost-greedy has
@@ -133,7 +138,7 @@ impl PikeVm {
         ctx: &mut PikeVmContext,
         start: usize,
         end: usize,
-    ) -> bool {
+    ) -> Option<Vec<Option<(usize, usize)>>> {
         ctx.reset();
         ctx.ensure_state_capacity(self.nfa.states.len());
 
@@ -160,13 +165,14 @@ impl PikeVm {
                     }
                 }
 
-                if pos == end
-                    && ctx.current_threads.iter().any(|t| {
+                if pos == end {
+                    let matched = ctx.current_threads.iter().find(|t| {
                         t.pending_skip == 0
                             && self.nfa.get(t.state).map(|s| s.is_match).unwrap_or(false)
-                    })
-                {
-                    return true;
+                    });
+                    if let Some(thread) = matched {
+                        return Some(thread.reconstruct_captures(&ctx.capture_arena));
+                    }
                 }
 
                 self.schedule_consuming_successors(&ctx.current_threads, input, pos, &mut sched);
@@ -197,7 +203,7 @@ impl PikeVm {
             }
         }
 
-        false
+        None
     }
 
     /// Returns capture groups for a match known to start at position 0.
@@ -675,6 +681,28 @@ impl PikeVm {
                     InstructionResult::Jump(pos + cap_len)
                 } else {
                     InstructionResult::Kill
+                }
+            }
+            // Groups set in here belong to the thread, so the answer is more than
+            // the yes or no the cache holds.
+            NfaInstruction::PositiveLookahead(inner_nfa) if inner_nfa.capture_count > 0 => {
+                let inner_vm = PikeVm::from_arc(Arc::clone(inner_nfa));
+                match inner_vm.captures_at(input, pos) {
+                    Some(groups) => {
+                        thread.record_groups(&mut ctx.capture_arena, &groups);
+                        InstructionResult::Continue
+                    }
+                    None => InstructionResult::Kill,
+                }
+            }
+            NfaInstruction::PositiveLookbehind(inner_nfa) if inner_nfa.capture_count > 0 => {
+                let inner_vm = PikeVm::from_arc(Arc::clone(inner_nfa));
+                match inner_vm.captures_ending_at(input, pos) {
+                    Some(groups) => {
+                        thread.record_groups(&mut ctx.capture_arena, &groups);
+                        InstructionResult::Continue
+                    }
+                    None => InstructionResult::Kill,
                 }
             }
             NfaInstruction::PositiveLookahead(inner_nfa) => {

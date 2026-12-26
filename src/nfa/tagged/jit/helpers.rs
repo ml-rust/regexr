@@ -6,6 +6,7 @@
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::hir::CodepointClass;
+use crate::nfa::tagged::PatternStep;
 use crate::nfa::Nfa;
 
 /// The one candidate width a JIT-compiled lookbehind may carry.
@@ -25,6 +26,32 @@ pub(crate) fn sole_lookbehind_width(widths: &[usize]) -> Result<usize> {
             "",
         )),
     }
+}
+
+/// The groups a set of alternation branches writes, without duplicates.
+///
+/// A branch that fails part way has already written some of them. The next
+/// branch must not see that, so the code saves them before the alternation and
+/// puts them back whenever a branch fails.
+pub(crate) fn groups_in_branches(branches: &[Vec<PatternStep>]) -> Vec<u32> {
+    fn collect(steps: &[PatternStep], groups: &mut Vec<u32>) {
+        for step in steps {
+            match step {
+                PatternStep::CaptureStart(idx) | PatternStep::CaptureEnd(idx) => groups.push(*idx),
+                PatternStep::Alt(branches) => {
+                    branches.iter().for_each(|branch| collect(branch, groups))
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut groups = Vec::new();
+    branches
+        .iter()
+        .for_each(|branch| collect(branch, &mut groups));
+    groups.sort_unstable();
+    groups.dedup();
+    groups
 }
 
 /// Runtime context for JIT-compiled Tagged NFA execution.

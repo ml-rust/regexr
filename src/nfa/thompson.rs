@@ -1,6 +1,6 @@
 //! Thompson's construction for building NFAs.
 
-use crate::error::Result;
+use crate::error::{Error, ErrorKind, Result};
 use crate::hir::{
     CodepointClass, Hir, HirAnchor, HirCapture, HirClass, HirExpr, HirLookaround,
     HirLookaroundKind, HirRepeat,
@@ -69,6 +69,8 @@ impl NfaBuilder {
             HirExpr::Anchor(anchor) => self.build_anchor(*anchor),
             HirExpr::Lookaround(la) => self.build_lookaround(la),
             HirExpr::Backref(n) => self.build_backref(*n),
+            // Only the backtracking engine compares text without regard to case.
+            HirExpr::BackrefFold(n) => Err(Error::new(ErrorKind::InvalidBackref(*n as usize), "")),
         }
     }
 

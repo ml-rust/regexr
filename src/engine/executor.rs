@@ -1197,10 +1197,24 @@ pub fn compile(nfa: Nfa) -> Result<CompiledRegex> {
 /// program exists and repeats nothing without bound (see
 /// [`crate::nfa::tagged::has_unbounded_repetition`]).
 ///
+/// Also false when a lookaround sets a group. The generated code evaluates
+/// lookarounds without recording what they capture.
+///
 /// The JIT has no step program to run otherwise and declines the pattern, so
 /// answering false there changes nothing.
 #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn tagged_jit_is_linear(nfa: &Nfa) -> bool {
+    use crate::nfa::NfaInstruction;
+    let sets_group = nfa.states.iter().any(|state| {
+        matches!(
+            &state.instruction,
+            Some(NfaInstruction::PositiveLookahead(inner) | NfaInstruction::PositiveLookbehind(inner))
+                if inner.capture_count > 0
+        )
+    });
+    if sets_group {
+        return false;
+    }
     crate::nfa::tagged::StepExtractor::new(nfa)
         .extract()
         .is_some_and(|steps| !crate::nfa::tagged::has_unbounded_repetition(&steps))
@@ -1267,7 +1281,9 @@ pub fn compile_from_hir(hir: &Hir) -> Result<CompiledRegex> {
     // faithfully (e.g. a bounded repeat followed by `+?` lets the lazy match
     // zero), so any non-greedy pattern falls through to `select_engine_from_hir`,
     // which routes it to PikeVm. (Non-greedy is not on the tiktoken hot path.)
-    if hir.props.has_lookaround && !hir.props.has_non_greedy {
+    // A backreference needs the backtracking engine, which evaluates
+    // lookarounds itself.
+    if hir.props.has_lookaround && !hir.props.has_non_greedy && !hir.props.has_backrefs {
         return Ok(compile_tagged_nfa_interp(hir, nfa::compile(hir)?));
     }
 
@@ -1610,10 +1626,8 @@ pub fn compile_with_jit(hir: &Hir) -> Result<CompiledRegex> {
                     backtracking_jit: None,
                 });
             }
-            Err(_e) => {
+            Err(_) => {
                 // TaggedNfa JIT failed - fall back to TaggedNfa interpreter
-                #[cfg(debug_assertions)]
-                eprintln!("[regexr] TaggedNfaJit failed for large unicode class, falling back to interpreter: {}", _e);
                 return Ok(compile_tagged_nfa_interp(hir, nfa));
             }
         }
@@ -1629,7 +1643,7 @@ pub fn compile_with_jit(hir: &Hir) -> Result<CompiledRegex> {
     // 2. Patterns with backreferences → Backtracking JIT (only way to handle backrefs)
     // Backtracking JIT is required for backreferences since DFA cannot handle them.
     #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
-    if hir.props.has_backrefs && !hir.props.has_lookaround {
+    if hir.props.has_backrefs {
         let literals = extract_literals(hir);
         let prefilter = Prefilter::from_literals(&literals);
         match jit::compile_backtracking(hir) {
@@ -1707,14 +1721,9 @@ pub fn compile_with_jit(hir: &Hir) -> Result<CompiledRegex> {
                     backtracking_jit: None,
                 });
             }
-            Err(_e) => {
+            Err(_) => {
                 // TaggedNfa JIT failed (e.g., lookahead with captures not yet supported).
                 // Fall back to TaggedNfa interpreter which handles all cases correctly.
-                #[cfg(debug_assertions)]
-                eprintln!(
-                    "[regexr] TaggedNfaJit failed, falling back to interpreter: {}",
-                    _e
-                );
                 return Ok(compile_tagged_nfa_interp(hir, nfa));
             }
         }
@@ -1723,7 +1732,7 @@ pub fn compile_with_jit(hir: &Hir) -> Result<CompiledRegex> {
     // Fall back to TaggedNfa interpreter when JIT feature is not available
     // Note: TaggedNfa interpreter is now always available (faster than PikeVm for lookaround)
     #[cfg(not(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64"))))]
-    if hir.props.has_lookaround || hir.props.has_non_greedy {
+    if (hir.props.has_lookaround || hir.props.has_non_greedy) && !hir.props.has_backrefs {
         return Ok(compile_tagged_nfa_interp(hir, nfa::compile(hir)?));
     }
 

@@ -332,34 +332,32 @@ impl Thread {
     /// Used for backref matching - more efficient than full reconstruction.
     /// Returns None if capture group is not set or incomplete.
     pub fn get_capture(&self, arena: &CaptureArena, group_idx: u32) -> Option<(usize, usize)> {
-        let mut start: Option<usize> = None;
         let mut end: Option<usize> = None;
 
-        // Walk backwards to find the most recent start and end for this group
+        // Walk backwards to the latest end, then to the start it closed. A start
+        // met before any end opened an iteration that has not finished.
         let mut current = self.capture_head;
         while let Some(index) = current {
-            let Some(node) = arena.get(index as usize) else {
-                break;
-            };
-            match &node.action {
-                CaptureAction::Start(idx, pos) if *idx == group_idx && start.is_none() => {
-                    start = Some(*pos);
-                }
-                CaptureAction::End(idx, pos) if *idx == group_idx && end.is_none() => {
-                    end = Some(*pos);
+            let node = arena.get(index as usize)?;
+            match (&node.action, end) {
+                (CaptureAction::End(idx, pos), None) if *idx == group_idx => end = Some(*pos),
+                (CaptureAction::Start(idx, pos), Some(end)) if *idx == group_idx => {
+                    return Some((*pos, end));
                 }
                 _ => {}
             }
-            // Early exit if we found both
-            if start.is_some() && end.is_some() {
-                break;
-            }
             current = node.parent;
         }
+        None
+    }
 
-        match (start, end) {
-            (Some(s), Some(e)) => Some((s, e)),
-            _ => None,
+    /// Takes over the groups a lookaround set, given its captures.
+    pub fn record_groups(&mut self, arena: &mut CaptureArena, groups: &[Option<(usize, usize)>]) {
+        for (idx, span) in groups.iter().enumerate().skip(1) {
+            if let Some((start, end)) = *span {
+                self.record_capture_start(arena, idx as u32, start);
+                self.record_capture_end(arena, idx as u32, end);
+            }
         }
     }
 }
