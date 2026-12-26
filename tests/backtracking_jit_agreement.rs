@@ -46,6 +46,19 @@ const PATTERNS: &[&str] = &[
     r"(\w)[^x]*\1",
     r"(a)[^x]*\1",
     r#"(\d)[^'"]+\1"#,
+    // A group that refers to itself reads its previous iteration.
+    r"(\1).",
+    r"(?:(a|\1b))*",
+    r"(.a?(\2?.+(?:a){1,2}?a?)){0,2}.+",
+    r"(a*\1? {0,2}|1){0,2}",
+    // Groups written on a path the search gives up.
+    r"(?:\1a|(b))+",
+    r"(a|b|c)+\1",
+    r"((a|ab)c|abcd)\1",
+    // A repeat inside a counted repeat, each with its own count.
+    r"(?:(\w)x{1,2}){2}\1",
+    // Loops over a body that can match the empty string.
+    r"(?:(a?)b?)*\1",
 ];
 
 const HAYSTACKS: &[&str] = &[
@@ -58,6 +71,10 @@ const HAYSTACKS: &[&str] = &[
     "str = 'Python string with \"nested\" quotes';",
     "no backreference here at all",
     "word word again",
+    "cBaa",
+    "bba",
+    "abcab abcabcd abcdabcd acac",
+    "axbxxa bxxbxb",
     "user@user and a@a",
     "12-12 and 34-56",
     "prefix-zz prefix-ab",

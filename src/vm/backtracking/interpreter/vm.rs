@@ -15,36 +15,39 @@ use super::super::shared::{
 /// A compiled backtracking regex.
 pub struct BacktrackingVm {
     /// Bytecode program.
-    code: Vec<Op>,
+    pub(in super::super) code: Vec<Op>,
     /// Number of capture groups (not slots).
-    capture_count: u32,
+    pub(in super::super) capture_count: u32,
+    /// Slots that hold where a self-referring group opened, after the captures.
+    pub(in super::super) open_slots: u32,
     /// Large byte classes (for classes with >4 ranges).
     /// Uses ByteClass for fast O(1) bitmap lookup.
-    byte_classes: Vec<ByteClass>,
+    pub(in super::super) byte_classes: Vec<ByteClass>,
     /// Large codepoint classes (for Unicode classes with multiple ranges).
     /// Uses CodepointClass for fast ASCII bitmap lookup.
     cp_classes: Vec<CodepointClass>,
     /// How many progress registers [`Op::MarkPos`] can address.
-    progress_regs: usize,
+    pub(in super::super) progress_regs: usize,
     /// Bytes a match can begin with, when the pattern pins them down.
     ///
     /// Every start position costs a full attempt — the slot reset plus entering
     /// the bytecode — so a search over text that mostly does not match spends
     /// nearly all of it on positions the first element rejects outright. This
     /// skips them with one indexed load.
-    first_bytes: Option<Box<ByteSet>>,
+    pub(in super::super) first_bytes: Option<Box<ByteSet>>,
 }
 
 impl BacktrackingVm {
     /// Creates a new backtracking VM from HIR.
     pub fn new(hir: &Hir) -> Self {
-        let mut compiler = Compiler::new();
+        let mut compiler = Compiler::new(hir.props.capture_count);
         compiler.compile(&hir.expr);
         compiler.emit(Op::Match);
 
         Self {
             code: compiler.code,
             capture_count: hir.props.capture_count,
+            open_slots: compiler.open_slots,
             byte_classes: compiler.byte_classes,
             cp_classes: compiler.cp_classes,
             progress_regs: compiler.progress_regs as usize,
@@ -55,6 +58,11 @@ impl BacktrackingVm {
     /// Returns the number of capture groups.
     pub fn capture_count(&self) -> u32 {
         self.capture_count
+    }
+
+    /// Slots a search needs: a pair per group, then the open positions.
+    pub(in super::super) fn slot_count(&self) -> usize {
+        (self.capture_count as usize + 1) * 2 + self.open_slots as usize
     }
 
     /// Finds the first match in the input.
@@ -78,7 +86,7 @@ impl BacktrackingVm {
         start: usize,
         limit: u64,
     ) -> Result<Option<(usize, usize)>, BudgetExhausted> {
-        let num_slots = (self.capture_count as usize + 1) * 2;
+        let num_slots = self.slot_count();
         let mut slots = vec![-1i32; num_slots];
         let mut budget = limit;
         let mut scratch = Scratch::new(self.progress_regs);
@@ -123,7 +131,7 @@ impl BacktrackingVm {
         from: usize,
         limit: u64,
     ) -> Result<Option<CaptureSlots>, BudgetExhausted> {
-        let num_slots = (self.capture_count as usize + 1) * 2;
+        let num_slots = self.slot_count();
         let mut slots = vec![-1i32; num_slots];
         let mut budget = limit;
         let mut scratch = Scratch::new(self.progress_regs);
@@ -220,11 +228,8 @@ impl BacktrackingVm {
                     }
                 }
 
-                Op::ByteRange(lo, hi) => {
-                    if pos < input.len() && input[pos] >= lo && input[pos] <= hi {
-                        pos += 1;
-                        pc += 1;
-                    } else if !trail.pop(&mut pc, &mut pos, &mut run_start, slots, progress) {
+                Op::Fail => {
+                    if !trail.pop(&mut pc, &mut pos, &mut run_start, slots, progress) {
                         return Ok(false);
                     }
                 }
@@ -332,15 +337,6 @@ impl BacktrackingVm {
                     }
                 }
 
-                Op::Any => {
-                    if pos < input.len() {
-                        pos += 1;
-                        pc += 1;
-                    } else if !trail.pop(&mut pc, &mut pos, &mut run_start, slots, progress) {
-                        return Ok(false);
-                    }
-                }
-
                 Op::RunScan { class, retry } => {
                     let Some(set) = self.byte_classes.get(class as usize) else {
                         return Ok(false);
@@ -397,18 +393,28 @@ impl BacktrackingVm {
                     pc = target;
                 }
 
+                Op::JumpUnless { class, target } => {
+                    let enters = input
+                        .get(pos)
+                        .is_some_and(|&byte| self.byte_classes[class as usize].contains(byte));
+                    pc = if enters { pc + 1 } else { target };
+                }
+
                 Op::Save(slot) => {
-                    let slot = slot as usize;
-                    if slot < slots.len() {
-                        trail.record_slot(slot as u16, slots[slot]);
-                        slots[slot] = pos as i32;
-                    }
+                    trail.set_slot(slots, slot, pos as i32);
+                    pc += 1;
+                }
+
+                Op::Close { group, open } => {
+                    let start = slots[open as usize];
+                    trail.set_slot(slots, group * 2, start);
+                    trail.set_slot(slots, group * 2 + 1, pos as i32);
                     pc += 1;
                 }
 
                 Op::MarkPos(reg) => {
                     let reg = reg as usize;
-                    trail.record_reg(reg as u16, progress[reg]);
+                    trail.record_reg(reg as u32, progress[reg]);
                     progress[reg] = pos;
                     pc += 1;
                 }
@@ -537,11 +543,11 @@ struct Trail {
     /// [`Op::RunScan`] run began, and unused by every other entry.
     stack: Vec<(u32, usize, usize)>,
     /// Capture slots overwritten since a choice point, with their old values.
-    slots: Vec<(u16, i32)>,
+    slots: Vec<(u32, i32)>,
     /// Where each choice point's run of `slots` begins.
     slot_frames: Vec<usize>,
     /// Progress registers overwritten since a choice point, with old values.
-    regs: Vec<(u16, usize)>,
+    regs: Vec<(u32, usize)>,
     /// Where each choice point's run of `regs` begins.
     reg_frames: Vec<usize>,
 }
@@ -589,10 +595,11 @@ impl Trail {
         self.stack.push((pc, pos, start));
     }
 
-    /// Notes that `slot` is about to be overwritten, so the innermost choice
-    /// point can put `old` back.
+    /// Writes `slot`, so that the innermost choice point can put the old value
+    /// back.
     #[inline]
-    fn record_slot(&mut self, slot: u16, old: i32) {
+    fn set_slot(&mut self, slots: &mut [i32], slot: u32, value: i32) {
+        let old = std::mem::replace(&mut slots[slot as usize], value);
         if let Some(&frame) = self.slot_frames.last() {
             // One entry per slot per frame: the first is the value to restore,
             // later writes in the same frame are undone by that same entry.
@@ -604,7 +611,7 @@ impl Trail {
 
     /// Notes that progress register `reg` is about to be overwritten.
     #[inline]
-    fn record_reg(&mut self, reg: u16, old: usize) {
+    fn record_reg(&mut self, reg: u32, old: usize) {
         if let Some(&frame) = self.reg_frames.last() {
             if !self.regs[frame..].iter().any(|&(r, _)| r == reg) {
                 self.regs.push((reg, old));
@@ -643,18 +650,42 @@ impl Trail {
     }
 }
 
+/// Whether `expr` contains a backreference to `group`.
+fn has_backref_to(expr: &HirExpr, group: u32) -> bool {
+    match expr {
+        HirExpr::Backref(to) => *to == group,
+        HirExpr::Concat(parts) | HirExpr::Alt(parts) => {
+            parts.iter().any(|part| has_backref_to(part, group))
+        }
+        HirExpr::Repeat(rep) => has_backref_to(&rep.expr, group),
+        HirExpr::Capture(cap) => has_backref_to(&cap.expr, group),
+        HirExpr::Lookaround(look) => has_backref_to(&look.expr, group),
+        HirExpr::Empty
+        | HirExpr::Literal(_)
+        | HirExpr::Class(_)
+        | HirExpr::UnicodeCpClass(_)
+        | HirExpr::Anchor(_) => false,
+    }
+}
+
 /// Compiler from HIR to bytecode.
 struct Compiler {
     code: Vec<Op>,
     byte_classes: Vec<ByteClass>,
     cp_classes: Vec<CodepointClass>,
     /// Progress registers handed out to nullable-body loops so far.
-    progress_regs: u16,
+    progress_regs: u32,
+    /// First slot after the captures.
+    first_open: u32,
+    /// Open-position slots handed out so far.
+    open_slots: u32,
 }
 
 impl Compiler {
-    fn new() -> Self {
+    fn new(capture_count: u32) -> Self {
         Self {
+            first_open: (capture_count + 1) * 2,
+            open_slots: 0,
             code: Vec::with_capacity(64),
             byte_classes: Vec::new(),
             cp_classes: Vec::new(),
@@ -671,17 +702,26 @@ impl Compiler {
     }
 
     /// Interns a byte class and returns its index in `byte_classes`.
-    fn byte_class(&mut self, ranges: Vec<ByteRange>) -> u16 {
-        let index = self.byte_classes.len() as u16;
+    fn byte_class(&mut self, ranges: Vec<ByteRange>) -> u32 {
+        let index = self.byte_classes.len() as u32;
         self.byte_classes.push(ByteClass::new(ranges));
         index
+    }
+
+    /// [`Self::byte_class`] for a membership table.
+    fn byte_set(&mut self, set: &ByteSet) -> u32 {
+        let ranges = (0..=255u8)
+            .filter(|&byte| set[byte as usize] != 0)
+            .map(|byte| ByteRange::new(byte, byte))
+            .collect();
+        self.byte_class(ranges)
     }
 
     /// Reserves a progress register for one repetition.
     ///
     /// Registers are per loop *node*, never shared, so a loop only ever reads
     /// back a position its own [`Op::MarkPos`] wrote.
-    fn progress_reg(&mut self) -> u16 {
+    fn progress_reg(&mut self) -> u32 {
         let reg = self.progress_regs;
         self.progress_regs += 1;
         reg
@@ -716,14 +756,13 @@ impl Compiler {
                     }
                 } else {
                     // Too many ranges - store in byte_classes table and use ByteClassRef
-                    let index = self.byte_classes.len() as u16;
                     // Convert (u8, u8) tuples to ByteRange and create ByteClass with bitmap
                     let byte_ranges: Vec<ByteRange> = class
                         .ranges
                         .iter()
                         .map(|&(lo, hi)| ByteRange::new(lo, hi))
                         .collect();
-                    self.byte_classes.push(ByteClass::new(byte_ranges));
+                    let index = self.byte_class(byte_ranges);
                     self.emit(Op::ByteClassRef {
                         index,
                         negated: class.negated,
@@ -740,9 +779,10 @@ impl Compiler {
                     } else {
                         self.emit(Op::CpRange(lo, hi));
                     }
-                } else if !class.ranges.is_empty() {
-                    // Multiple ranges - store full CodepointClass for ASCII bitmap optimization
-                    let index = self.cp_classes.len() as u16;
+                } else {
+                    // Multiple ranges - store full CodepointClass for ASCII bitmap optimization.
+                    // No ranges at all goes here too: such a class matches nothing.
+                    let index = self.cp_classes.len() as u32;
                     self.cp_classes.push(class.clone());
                     self.emit(Op::CpClassRef {
                         index,
@@ -759,6 +799,7 @@ impl Compiler {
 
             HirExpr::Alt(alts) => {
                 if alts.is_empty() {
+                    self.emit(Op::Fail);
                     return;
                 }
                 if alts.len() == 1 {
@@ -810,26 +851,29 @@ impl Compiler {
                         // Exact count, nothing more to do
                     }
                     Some(max_val) => {
-                        // {min, max}: emit (max - min) optional copies
+                        // {min, max}: emit (max - min) optional copies.
+                        // Stopping at one copy leaves them all: trying a later
+                        // copy instead would repeat the same attempt, once per
+                        // copy, and multiply where such repeats nest.
+                        let mut leave = Vec::new();
                         for _ in min..max_val {
+                            let split_pc = self.pc();
+                            self.emit(Op::Split(0));
                             if greedy {
-                                let split_pc = self.pc();
-                                self.emit(Op::Split(0)); // Try match, on fail skip
-                                self.compile(&rep.expr);
-                                let target = self.pc();
-                                self.code[split_pc as usize] = Op::Split(target);
+                                leave.push(split_pc);
                             } else {
-                                // Non-greedy: try skip first
-                                let split_pc = self.pc();
-                                self.emit(Op::Split(0));
-                                let jump_pc = self.pc();
+                                leave.push(self.pc());
                                 self.emit(Op::Jump(0));
-                                let target = self.pc();
-                                self.code[split_pc as usize] = Op::Split(target);
-                                self.compile(&rep.expr);
-                                let after = self.pc();
-                                self.code[jump_pc as usize] = Op::Jump(after);
+                                self.code[split_pc as usize] = Op::Split(self.pc());
                             }
+                            self.compile(&rep.expr);
+                        }
+                        let exit = self.pc();
+                        for pc in leave {
+                            self.code[pc as usize] = match self.code[pc as usize] {
+                                Op::Split(_) => Op::Split(exit),
+                                _ => Op::Jump(exit),
+                            };
                         }
                     }
                     None => {
@@ -855,13 +899,7 @@ impl Compiler {
                             .then(|| crate::literal::single_byte_run_set(&rep.expr))
                             .flatten()
                             .map(|set| {
-                                let ranges: Vec<ByteRange> = set
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, member)| **member != 0)
-                                    .map(|(byte, _)| ByteRange::new(byte as u8, byte as u8))
-                                    .collect();
-                                let class = self.byte_class(ranges);
+                                let class = self.byte_set(&set);
                                 let scan_pc = self.pc();
                                 self.emit(Op::RunScan { class, retry: 0 });
                                 scan_pc
@@ -869,6 +907,16 @@ impl Compiler {
 
                         let loop_start = self.pc();
                         if greedy {
+                            // The scan stops on a byte the run does not cover.
+                            // Often the body cannot begin with it either.
+                            let peek = run_scan
+                                .and_then(|_| crate::literal::expr_first_byte_set(&rep.expr))
+                                .map(|set| {
+                                    let class = self.byte_set(&set);
+                                    let peek_pc = self.pc();
+                                    self.emit(Op::JumpUnless { class, target: 0 });
+                                    peek_pc
+                                });
                             let split_pc = self.pc();
                             self.emit(Op::Split(0)); // Try match, on fail exit
                             if let Some(reg) = guard {
@@ -894,6 +942,13 @@ impl Compiler {
                             }
                             let exit = self.pc();
                             self.code[split_pc as usize] = Op::Split(exit);
+                            if let Some(peek_pc) = peek {
+                                if let Op::JumpUnless { target, .. } =
+                                    &mut self.code[peek_pc as usize]
+                                {
+                                    *target = exit;
+                                }
+                            }
                         } else {
                             // Non-greedy: try exit first
                             let split_pc = self.pc();
@@ -918,16 +973,26 @@ impl Compiler {
             }
 
             HirExpr::Capture(cap) => {
-                let start_slot = (cap.index as u16) * 2;
-                let end_slot = start_slot + 1;
+                let start_slot = cap.index * 2;
 
-                self.emit(Op::Save(start_slot));
-                self.compile(&cap.expr);
-                self.emit(Op::Save(end_slot));
+                if has_backref_to(&cap.expr, cap.index) {
+                    let open = self.first_open + self.open_slots;
+                    self.open_slots += 1;
+                    self.emit(Op::Save(open));
+                    self.compile(&cap.expr);
+                    self.emit(Op::Close {
+                        group: cap.index,
+                        open,
+                    });
+                } else {
+                    self.emit(Op::Save(start_slot));
+                    self.compile(&cap.expr);
+                    self.emit(Op::Save(start_slot + 1));
+                }
             }
 
             HirExpr::Backref(group) => {
-                self.emit(Op::Backref(*group as u16));
+                self.emit(Op::Backref(*group));
             }
 
             HirExpr::Anchor(anchor) => match anchor {
