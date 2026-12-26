@@ -33,27 +33,28 @@ pub type CaptureSlots = Vec<Option<(usize, usize)>>;
 pub struct BudgetExhausted;
 
 /// Bytecode instructions for the backtracking VM.
+///
+/// Both backends run this program: the interpreter steps through it and the
+/// JIT translates it one instruction at a time, so what a pattern means is
+/// decided once, in the compiler that emits it.
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub enum Op {
     /// Match a single byte.
     Byte(u8),
-    /// Match a byte range [lo, hi].
-    ByteRange(u8, u8),
+    /// Backtrack: nothing matches here.
+    Fail,
     /// Match any byte except these (negated class with up to 4 ranges inline).
     NotByteRanges { count: u8, ranges: [(u8, u8); 4] },
     /// Match any byte in these ranges (up to 4 ranges inline).
     ByteRanges { count: u8, ranges: [(u8, u8); 4] },
     /// Match any byte in a large class (index into byte_classes table).
-    ByteClassRef { index: u16, negated: bool },
+    ByteClassRef { index: u32, negated: bool },
     /// Match a Unicode codepoint range.
     CpRange(u32, u32),
     /// Negated Unicode codepoint range.
     NotCpRange(u32, u32),
     /// Match a Unicode codepoint class (index into cp_classes table).
-    CpClassRef { index: u16, negated: bool },
-    /// Match any byte.
-    Any,
+    CpClassRef { index: u32, negated: bool },
     /// Split: try pc+1 first, on backtrack try target.
     Split(u32),
     /// Consume a run of bytes from a class, recording the whole run as one
@@ -63,13 +64,25 @@ pub enum Op {
     /// per byte. The run is equivalent because the body consumes exactly one
     /// byte and writes nothing, so the only state a shorter attempt needs is the
     /// position — which [`Op::RunRetry`] walks back one byte at a time.
-    RunScan { class: u16, retry: u32 },
+    RunScan { class: u32, retry: u32 },
     /// Give one byte of a [`Op::RunScan`] run back, or backtrack past it.
     RunRetry,
+    /// Jump to `target` unless the next byte is in the class.
+    ///
+    /// Placed at a loop head whose body can only begin with those bytes: the
+    /// body would push a choice point, fail at once and unwind back to `target`.
+    JumpUnless { class: u32, target: u32 },
     /// Jump to target.
     Jump(u32),
-    /// Save position to capture slot.
-    Save(u16),
+    /// Save position to a slot.
+    Save(u32),
+    /// Close a group that refers to itself: its start comes from slot `open`,
+    /// its end is the position.
+    ///
+    /// Inside such a group a backreference means the *previous* iteration's
+    /// text, so the span must stay whole until the group closes. Writing the
+    /// start on entry would pair it with the old end.
+    Close { group: u32, open: u32 },
     /// Match (success).
     Match,
     /// Start of text (`^` without `(?m)`, `\A`).
@@ -89,10 +102,10 @@ pub enum Op {
     /// Not word boundary.
     NotWordBoundary,
     /// Backreference to group N.
-    Backref(u16),
+    Backref(u32),
     /// Record the current position in progress register N, on entry to a
     /// repetition body.
-    MarkPos(u16),
+    MarkPos(u32),
     /// Reject a repetition iteration that consumed nothing.
     ///
     /// Backtracks if the position still equals the one [`Op::MarkPos`] wrote to
@@ -103,7 +116,7 @@ pub enum Op {
     /// Rejecting the iteration — rather than keeping it and then leaving the
     /// loop — is what makes the empty-body case agree with the executable spec
     /// in `crate::reference` and with the PikeVM.
-    AssertProgress(u16),
+    AssertProgress(u32),
 }
 
 /// Decode UTF-8 codepoint from bytes.

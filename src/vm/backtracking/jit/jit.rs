@@ -6,7 +6,9 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::hir::Hir;
 
 use super::super::interpreter::BacktrackingVm;
-use super::super::shared::{BudgetExhausted, CaptureSlots, DEFAULT_BACKTRACK_LIMIT};
+use super::super::shared::{is_word_byte, BudgetExhausted, CaptureSlots, DEFAULT_BACKTRACK_LIMIT};
+use crate::literal::ByteSet;
+use crate::nfa::ByteClass;
 
 use dynasmrt::ExecutableBuffer;
 
@@ -24,21 +26,29 @@ use super::x86_64::BacktrackingCompiler;
 #[cfg(target_arch = "aarch64")]
 use super::aarch64::BacktrackingCompiler;
 
-// Platform-specific function pointer type
+/// The generated search: input, input length, slots, step budget.
+///
+/// Slot 0 holds the first start position on entry; every other slot is -1.
 #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
-type MatchFn = unsafe extern "win64" fn(*const u8, usize, *mut i64, u64) -> i64;
+pub(super) type MatchFn = unsafe extern "win64" fn(*const u8, usize, *mut i64, u64) -> i64;
 #[cfg(all(target_arch = "x86_64", not(target_os = "windows")))]
-type MatchFn = unsafe extern "sysv64" fn(*const u8, usize, *mut i64, u64) -> i64;
+pub(super) type MatchFn = unsafe extern "sysv64" fn(*const u8, usize, *mut i64, u64) -> i64;
 // ARM64 uses AAPCS64 on all platforms (extern "C")
 #[cfg(target_arch = "aarch64")]
-type MatchFn = unsafe extern "C" fn(*const u8, usize, *mut i64, u64) -> i64;
+pub(super) type MatchFn = unsafe extern "C" fn(*const u8, usize, *mut i64, u64) -> i64;
 
-/// Returned by the generated code when its choice-point stack filled up.
+/// Returned by the generated code after a match.
+pub(super) const MATCHED: i64 = 0;
+
+/// Returned by the generated code when no start position matches.
+pub(super) const NO_MATCH: i64 = -1;
+
+/// Returned by the generated code when its undo stack filled up.
 ///
 /// The generated code keeps choice points in a fixed stack frame, which a deep
 /// enough backtrack will fill. That is not "no match" — the search never
-/// finished — so it is reported distinctly from the `-1` no-match result and
-/// the caller re-runs on the interpreter, whose stack grows with demand.
+/// finished — so it is reported distinctly and the caller re-runs on the
+/// interpreter, whose stack grows with demand.
 pub(super) const STACK_EXHAUSTED: i64 = -2;
 
 /// Returned by the generated code when the caller's step budget ran out.
@@ -48,6 +58,16 @@ pub(super) const STACK_EXHAUSTED: i64 = -2;
 /// retry: the interpreter would spend the same budget on the same search, so
 /// this is reported straight to the caller as [`BudgetExhausted`].
 pub(super) const BUDGET_EXHAUSTED: i64 = -3;
+
+/// The bytes a class admits, as the table the generated code reads.
+pub(super) fn byte_table(class: &ByteClass, negated: bool) -> ByteSet {
+    std::array::from_fn(|byte| u8::from(class.contains(byte as u8) != negated))
+}
+
+/// The bytes `\b` and `\B` count as part of a word.
+pub(super) fn word_table() -> ByteSet {
+    std::array::from_fn(|byte| u8::from(is_word_byte(byte as u8)))
+}
 
 /// Raw slot entries a search keeps on the stack before it has to allocate.
 ///
@@ -71,32 +91,16 @@ fn slot_buffer<'a>(
     }
 }
 
-/// Adds `offset` to every set slot, turning suffix-relative offsets absolute.
-fn shift_slots(slots: &mut [i64], offset: usize) {
-    if offset == 0 {
-        return;
-    }
-    for slot in slots.iter_mut().filter(|slot| **slot >= 0) {
-        *slot += offset as i64;
-    }
-}
-
-/// Copies the interpreter's answer into a raw slot buffer, shifted by `offset`.
+/// Copies the interpreter's answer into a raw slot buffer.
 /// Returns whether there was a match to copy.
-fn write_slots(slots: &mut [i64], caps: Option<&[Option<(usize, usize)>]>, offset: usize) -> bool {
+fn write_slots(slots: &mut [i64], caps: Option<&[Option<(usize, usize)>]>) -> bool {
     slots.fill(-1);
     let Some(caps) = caps else {
         return false;
     };
     for (pair, group) in slots.chunks_exact_mut(2).zip(caps) {
-        let Some(&(start, end)) = group.as_ref() else {
-            continue;
-        };
-        if let Some(slot) = pair.first_mut() {
-            *slot = (start + offset) as i64;
-        }
-        if let Some(slot) = pair.get_mut(1) {
-            *slot = (end + offset) as i64;
+        if let (Some(&(start, end)), [first, second]) = (group.as_ref(), pair) {
+            (*first, *second) = (start as i64, end as i64);
         }
     }
     true
@@ -106,27 +110,14 @@ fn write_slots(slots: &mut [i64], caps: Option<&[Option<(usize, usize)>]>, offse
 pub struct BacktrackingJit {
     /// Executable code buffer (kept alive for the function pointer).
     #[allow(dead_code)]
-    pub(super) code: ExecutableBuffer,
+    code: ExecutableBuffer,
     /// Entry point for matching.
-    pub(super) match_fn: MatchFn,
-    /// Number of capture groups.
-    pub(super) capture_count: u32,
-    /// The same pattern on the interpreter, which every search can fall back to.
+    match_fn: MatchFn,
+    /// The program the code was generated from.
     ///
-    /// It answers two cases the generated code cannot. First, a search that
-    /// starts past position 0 when the pattern depends on what precedes the
-    /// match — a start anchor (`^` / `\A`) or `\b`/`\B` — because the generated
-    /// code has no start-offset parameter, so such a search would have to run on
-    /// a slice, which makes the slice's first byte look like the start of text.
-    /// Second, a search that fills the generated code's fixed choice-point stack
-    /// (see [`STACK_EXHAUSTED`]); the interpreter's stack grows with demand.
-    ///
-    /// Lookbehind is not in the first list because it cannot reach this engine:
-    /// `compile_with_jit` only routes a pattern here when it has backreferences
-    /// and *no* lookaround.
-    pub(super) vm: BacktrackingVm,
-    /// Whether a resumed search has to go to [`Self::vm`] to see its left context.
-    pub(super) needs_left_context: bool,
+    /// It answers a search that fills the generated code's fixed undo stack (see
+    /// [`STACK_EXHAUSTED`]); the interpreter's stack grows with demand.
+    vm: BacktrackingVm,
 }
 
 impl BacktrackingJit {
@@ -135,32 +126,43 @@ impl BacktrackingJit {
         self.find(input).is_some()
     }
 
-    /// Runs the generated code over the whole of `input`, leaving the raw slot
-    /// pairs in `slots`.
+    /// Runs the generated code over `input` from `from`, leaving the raw slots in
+    /// `slots`.
     ///
     /// `Ok(true)`/`Ok(false)` is a finished search; `Err(Retry)` means it ran out
-    /// of choice-point stack and the caller must ask the interpreter, and
-    /// `Err(Budget)` means the caller's own limit stopped it.
-    fn run(&self, input: &[u8], limit: u64, slots: &mut [i64]) -> std::result::Result<bool, Halt> {
+    /// of undo stack and the caller must ask the interpreter, and `Err(Budget)`
+    /// means the caller's own limit stopped it.
+    fn run(
+        &self,
+        input: &[u8],
+        from: usize,
+        limit: u64,
+        slots: &mut [i64],
+    ) -> std::result::Result<bool, Halt> {
+        assert!(from <= input.len() && slots.len() == self.slot_len());
         slots.fill(-1);
+        if let Some(first) = slots.first_mut() {
+            *first = from as i64;
+        }
+        // SAFETY: the code reads `input` only below its length, keeps the start
+        // position at or below it, and addresses the slots of the program it was
+        // generated from, which is how long `slots` was just checked to be.
         let result =
             unsafe { (self.match_fn)(input.as_ptr(), input.len(), slots.as_mut_ptr(), limit) };
 
         match result {
             STACK_EXHAUSTED => Err(Halt::Retry),
             BUDGET_EXHAUSTED => Err(Halt::Budget),
-            negative if negative < 0 => Ok(false),
-            _ => Ok(true),
+            result => Ok(result == MATCHED),
         }
     }
 
-    /// Runs a search and leaves the raw slot pairs in `slots`, which must hold
+    /// Runs a search and leaves the raw slots in `slots`, which must hold
     /// [`Self::slot_len`] entries.
     ///
-    /// Slots are already shifted to absolute input offsets. This is the shared
-    /// body of the capture and find entry points: `find` reads slot 0 straight
-    /// out of the buffer instead of building a vector it would throw away, which
-    /// matters because iteration calls it once per match.
+    /// This is the shared body of the capture and find entry points: `find` reads
+    /// slot 0 straight out of the buffer instead of building a vector it would
+    /// throw away, which matters because iteration calls it once per match.
     fn search(
         &self,
         input: &[u8],
@@ -168,34 +170,22 @@ impl BacktrackingJit {
         limit: u64,
         slots: &mut [i64],
     ) -> std::result::Result<bool, BudgetExhausted> {
-        if self.needs_left_context && from > 0 {
-            let caps = self.vm.try_captures_from(input, from, limit)?;
-            return Ok(write_slots(slots, caps.as_deref(), 0));
-        }
-        let (haystack, offset) = if from == 0 {
-            (input, 0)
-        } else {
-            (&input[from..], from)
-        };
-        match self.run(haystack, limit, slots) {
-            Ok(false) => Ok(false),
-            Ok(true) => {
-                shift_slots(slots, offset);
-                Ok(true)
-            }
+        match self.run(input, from, limit, slots) {
+            Ok(found) => Ok(found),
             // A full stack is not an answer, so the search continues on the
             // interpreter, which grows its stack instead of capping it.
             Err(Halt::Retry) => {
-                let caps = self.vm.try_captures_from(haystack, 0, limit)?;
-                Ok(write_slots(slots, caps.as_deref(), offset))
+                let caps = self.vm.try_captures_from(input, from, limit)?;
+                Ok(write_slots(slots, caps.as_deref()))
             }
             Err(Halt::Budget) => Err(BudgetExhausted),
         }
     }
 
-    /// Number of raw slot entries a search buffer must hold.
+    /// Number of raw slots a search needs: the interpreter's, then its progress
+    /// registers.
     fn slot_len(&self) -> usize {
-        (self.capture_count as usize + 1) * 2
+        self.vm.slot_count() + self.vm.progress_regs
     }
 
     /// Finds the first match, returning (start, end).
@@ -233,6 +223,7 @@ impl BacktrackingJit {
         Ok(Some(
             slots
                 .chunks_exact(2)
+                .take(self.vm.capture_count as usize + 1)
                 .map(|pair| match (pair.first(), pair.get(1)) {
                     (Some(&start), Some(&end)) if start >= 0 && end >= 0 => {
                         Some((start as usize, end as usize))
@@ -250,10 +241,7 @@ impl BacktrackingJit {
 
     /// Finds the leftmost match starting at or after `from`.
     ///
-    /// Patterns that read left context go to the interpreter, which matches at an
-    /// absolute position with the full input visible; everything else can safely
-    /// run on the suffix slice, whose end — and so `$`/`\Z` — is the end of the
-    /// input.
+    /// The whole input stays visible, so anchors and `\b` see what precedes `from`.
     pub fn find_from(&self, input: &[u8], from: usize) -> Option<(usize, usize)> {
         if from > input.len() {
             return None;
@@ -284,16 +272,12 @@ impl BacktrackingJit {
     /// Debug method to see raw results
     #[cfg(test)]
     pub fn debug_match(&self, input: &[u8]) -> (i64, Vec<i64>) {
-        let num_slots = (self.capture_count as usize + 1) * 2;
-        let mut captures: Vec<i64> = vec![-1; num_slots];
-
-        let result = unsafe {
-            (self.match_fn)(
-                input.as_ptr(),
-                input.len(),
-                captures.as_mut_ptr(),
-                DEFAULT_BACKTRACK_LIMIT,
-            )
+        let mut captures = vec![-1; self.slot_len()];
+        let result = match self.run(input, 0, DEFAULT_BACKTRACK_LIMIT, &mut captures) {
+            Ok(true) => MATCHED,
+            Ok(false) => NO_MATCH,
+            Err(Halt::Retry) => STACK_EXHAUSTED,
+            Err(Halt::Budget) => BUDGET_EXHAUSTED,
         };
 
         (result, captures)
@@ -302,37 +286,18 @@ impl BacktrackingJit {
 
 /// Compiles a HIR pattern to a backtracking JIT.
 ///
-/// Returns an error for patterns that require complex backtracking within captures,
-/// such as `(a+)\1` where the backref refers to a capture containing an unbounded
-/// repetition. These patterns should fall back to PikeVM.
+/// Returns an error for what the generated code cannot do, such as Unicode
+/// codepoint classes; those patterns run on the interpreter.
 pub fn compile_backtracking(hir: &Hir) -> Result<BacktrackingJit> {
-    // Note: We now support backrefs to captures with unbounded repetitions like (\w+)\1.
-    // The greedy repetition code properly saves choice points and updates capture ends
-    // during backtracking.
-
-    // An unbounded loop over a body that can match empty needs a progress guard,
-    // and the guard needs per-loop state that survives backtracking — which the
-    // generated code has no room for, since a choice point only restores the
-    // position, the start offset and the iteration count. The interpreter keeps
-    // that state properly (`Op::MarkPos` / `Op::ExitIfNoProgress`), so these
-    // patterns compile there instead of looping forever here.
-    if crate::hir::has_unbounded_nullable_repeat(&hir.expr) {
+    if hir.props.has_lookaround {
         return Err(Error::new(
-            ErrorKind::Jit("unbounded repetition over a nullable body".to_string()),
+            ErrorKind::Jit("Lookarounds not supported in backtracking JIT".to_string()),
             "",
         ));
     }
-
-    let compiler = BacktrackingCompiler::new(hir)?;
-    let mut jit = compiler.compile()?;
-
-    // A resumed search can only slice the input when nothing in the pattern
-    // depends on what precedes the match start.
-    let props = &hir.props;
-    jit.needs_left_context =
-        props.has_start_anchor || props.has_multiline_anchors || props.has_word_boundary;
-
-    Ok(jit)
+    let vm = BacktrackingVm::new(hir);
+    let (code, match_fn) = BacktrackingCompiler::new(&vm)?.compile()?;
+    Ok(BacktrackingJit { code, match_fn, vm })
 }
 
 #[cfg(test)]

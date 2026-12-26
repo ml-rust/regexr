@@ -4,6 +4,19 @@ All notable changes to this project are documented here. The format is based on 
 
 Each release must have a non-empty section here before it can be tagged — `.github/workflows/release-validate.yml` refuses a tag whose version has no entry, and the GitHub Release body is this file's section for that version.
 
+## [Unreleased]
+
+### Fixed
+
+- With the JIT enabled, a backreference inside its own group read outside the input and could crash the process: `(\1).` on an empty text.
+- With the JIT enabled, a backreference pattern with alternatives or nested repeats found matches that are not there and missed real ones: `((a|ab)c|abcd)\1` found nothing in `abcdabcd`.
+- A backreference inside its own group now means the group's previous iteration, as in PCRE, instead of panicking or matching a partial span.
+- A bounded repeat of a repeat, like `(?:a?){0,20}`, no longer tries the same attempt once per copy on the backtracking engine.
+
+### Changed
+
+- The backtracking JIT now also runs patterns with `\b`, `\B` and unbounded repeats of a body that can match empty.
+
 ## [0.6.2] - 2026-11-06
 
 ### Changed
