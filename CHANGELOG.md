@@ -6,9 +6,11 @@ Each release must have a non-empty section here before it can be tagged — `.gi
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-27
+
 ### Fixed
 
-- `\b` and `\B` under the `u` flag now count letters and digits outside ASCII as word characters, like `\w` does.
+- Word boundaries in Unicode mode now count non-ASCII letters and digits as word characters.
 
 ## [0.7.0] - 2026-12-27
 
