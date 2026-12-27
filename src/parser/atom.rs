@@ -130,6 +130,8 @@ impl Parser<'_> {
             EscapeKind::LineBreak => Ok(Expr::LineBreak),
             EscapeKind::AnyExceptNewline => Ok(Expr::AnyExceptNewline),
 
+            EscapeKind::WordBoundary if self.flags.unicode => Ok(unicode_boundary(true)),
+            EscapeKind::NotWordBoundary if self.flags.unicode => Ok(unicode_boundary(false)),
             EscapeKind::WordBoundary => Ok(Expr::Anchor(Anchor::WordBoundary)),
             EscapeKind::NotWordBoundary => Ok(Expr::Anchor(Anchor::NotWordBoundary)),
             EscapeKind::StartOfInput => Ok(Expr::Anchor(Anchor::StartOfInput)),
@@ -164,4 +166,27 @@ impl Parser<'_> {
             }),
         }
     }
+}
+
+/// `\b` or `\B` in Unicode mode, where a word character can be several bytes
+/// long and the byte test behind [`Anchor::WordBoundary`] cannot see it.
+/// Built from lookarounds over `\w`, so every engine has the same word.
+fn unicode_boundary(at_boundary: bool) -> Expr {
+    use LookaroundKind::*;
+    let word = |kind| {
+        let expr = Expr::PerlClass(PerlClassKind::Word);
+        Expr::Lookaround(Box::new(Lookaround { expr, kind }))
+    };
+    let (after_word, after_other) = match at_boundary {
+        true => (NegativeLookahead, PositiveLookahead),
+        false => (PositiveLookahead, NegativeLookahead),
+    };
+    let sides = Expr::Alt(vec![
+        Expr::Concat(vec![word(PositiveLookbehind), word(after_word)]),
+        Expr::Concat(vec![word(NegativeLookbehind), word(after_other)]),
+    ]);
+    Expr::Group(Box::new(Group {
+        expr: sides,
+        kind: GroupKind::NonCapturing,
+    }))
 }

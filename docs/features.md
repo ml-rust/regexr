@@ -122,6 +122,9 @@ assert_eq!(re.find("<a><b>").unwrap().as_str(), "<a><b>");
 - `\b` - Word boundary
 - `\B` - Non-word boundary
 
+A word is made of the characters `\w` matches, so it is ASCII unless the `u`
+flag is set.
+
 ```rust
 let re = Regex::new(r"^\d+").unwrap();
 assert!(re.is_match("123abc"));

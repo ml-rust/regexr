@@ -6,6 +6,10 @@ Each release must have a non-empty section here before it can be tagged — `.gi
 
 ## [Unreleased]
 
+### Fixed
+
+- `\b` and `\B` under the `u` flag now count letters and digits outside ASCII as word characters, like `\w` does.
+
 ## [0.7.0] - 2026-12-27
 
 ### Breaking

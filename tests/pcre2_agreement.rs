@@ -92,3 +92,22 @@ fn matches_and_groups_agree_with_pcre2() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[test]
+fn a_unicode_boundary_sees_letters_of_several_bytes() {
+    let spans = |pattern: &str, text: &str, jit: bool| -> Vec<(usize, usize)> {
+        let re = RegexBuilder::new(pattern).jit(jit).build().unwrap();
+        re.find_iter(text).map(|m| (m.start(), m.end())).collect()
+    };
+    for jit in [false, true] {
+        assert_eq!(
+            spans(r"(?u)\b", "é-漢a", jit),
+            [(0, 0), (2, 2), (3, 3), (7, 7)]
+        );
+        assert_eq!(spans(r"(?u)\bé\b", "é té é1 é", jit), [(0, 2), (11, 13)]);
+        assert_eq!(spans(r"(?u)a\B", "aé a-", jit), [(0, 1)]);
+        // Without `u` a word is ASCII, also behind a group that sets it.
+        assert_eq!(spans(r"(?u:\bт)\b", "т т1", jit), [(3, 5)]);
+        assert_eq!(spans(r"\ba\b", "éa a", jit), [(2, 3), (4, 5)]);
+    }
+}
