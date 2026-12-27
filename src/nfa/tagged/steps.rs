@@ -277,7 +277,7 @@ fn utf8_width_set(cpclass: &crate::hir::CodepointClass) -> Option<Vec<usize>> {
     // touches it when the two overlap.
     let bounds = crate::nfa::utf8_automata::UTF8_WIDTH_BOUNDARIES;
     let mut widths = Vec::new();
-    for &(start, end) in &cpclass.ranges {
+    for &(start, end) in cpclass.ranges.iter() {
         for band in 0..4 {
             if start < bounds[band + 1] && end >= bounds[band] && !widths.contains(&(band + 1)) {
                 widths.push(band + 1);
@@ -623,6 +623,15 @@ pub(crate) fn greedy_star_body(
 /// already the fallback this extractor uses for every other shape it declines.
 const MAX_EXTRACTED_STEPS: usize = 200_000;
 
+/// Maximum nesting depth of alternation forks during step extraction.
+///
+/// Chained optional or alternation groups (such as `{1,60}`) duplicate the
+/// remainder of the pattern at every fork ($2^k$ paths). Bailing out on the
+/// first branch that reaches this depth unwinds immediately instead of
+/// burning `MAX_EXTRACTED_STEPS` iterations and allocations before falling
+/// back to the PikeVm. Real tokenizer patterns stay well below this limit.
+const MAX_ALT_DEPTH: u32 = 16;
+
 /// Extracts pattern steps from an NFA for fast matching.
 pub struct StepExtractor<'a> {
     nfa: &'a Nfa,
@@ -946,7 +955,7 @@ impl<'a> StepExtractor<'a> {
                 for &target in state.epsilon.iter() {
                     let mut branch_visited = visited.to_vec();
                     branch_visited[current as usize] = true;
-                    let Some(branch_steps) = self.extract_branch(target, &mut branch_visited)
+                    let Some(branch_steps) = self.extract_branch(target, &mut branch_visited, 1)
                     else {
                         // A branch this walk cannot represent: fall back.
                         return Vec::new();
@@ -964,7 +973,12 @@ impl<'a> StepExtractor<'a> {
     }
 
     /// Extracts steps from a single branch of an alternation.
-    fn extract_branch(&self, start: StateId, visited: &mut [bool]) -> Option<Vec<PatternStep>> {
+    fn extract_branch(
+        &self,
+        start: StateId,
+        visited: &mut [bool],
+        alt_depth: u32,
+    ) -> Option<Vec<PatternStep>> {
         let mut steps = Vec::new();
         let mut current = start;
         let mut iteration = 0;
@@ -1139,7 +1153,7 @@ impl<'a> StepExtractor<'a> {
                 }
 
                 // Not a greedy star, treat as alternation
-                if self.alternation_loops_back(current) {
+                if alt_depth >= MAX_ALT_DEPTH || self.alternation_loops_back(current) {
                     return None;
                 }
                 let mut alternatives: Vec<Vec<PatternStep>> = Vec::new();
@@ -1158,7 +1172,8 @@ impl<'a> StepExtractor<'a> {
                     // A branch that cannot be represented is not an empty branch.
                     // Treating the two alike lets the rest of the pattern vanish
                     // from that arm while the step program still looks complete.
-                    let branch_steps = self.extract_branch(target, &mut branch_visited)?;
+                    let branch_steps =
+                        self.extract_branch(target, &mut branch_visited, alt_depth + 1)?;
                     alternatives.push(branch_steps);
                     any_valid = true;
                 }
@@ -1171,7 +1186,7 @@ impl<'a> StepExtractor<'a> {
 
             // More than 2 epsilons - must be alternation
             if state.epsilon.len() > 2 {
-                if self.alternation_loops_back(current) {
+                if alt_depth >= MAX_ALT_DEPTH || self.alternation_loops_back(current) {
                     return None;
                 }
                 let mut alternatives: Vec<Vec<PatternStep>> = Vec::new();
@@ -1186,7 +1201,8 @@ impl<'a> StepExtractor<'a> {
                         any_valid = true;
                         continue;
                     }
-                    let branch_steps = self.extract_branch(target, &mut branch_visited)?;
+                    let branch_steps =
+                        self.extract_branch(target, &mut branch_visited, alt_depth + 1)?;
                     alternatives.push(branch_steps);
                     any_valid = true;
                 }
@@ -1797,6 +1813,18 @@ mod extraction_budget_tests {
         }
         let nfa = build_nfa(&pattern);
         assert!(StepExtractor::new(&nfa).extract().is_none());
+    }
+
+    #[test]
+    fn chained_optional_quantifier_bails_out_before_budget() {
+        let nfa = build_nfa(r"[\p{L}\p{N}_$]{1,60}x0");
+        let extractor = StepExtractor::new(&nfa);
+        assert!(extractor.extract().is_none());
+        let spent = MAX_EXTRACTED_STEPS - extractor.budget.get();
+        assert!(
+            spent < 1_000,
+            "chained optional quantifier burned {spent} steps instead of bailing out early"
+        );
     }
 }
 
