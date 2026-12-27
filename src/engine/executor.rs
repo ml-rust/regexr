@@ -1193,31 +1193,20 @@ pub fn compile(nfa: Nfa) -> Result<CompiledRegex> {
     })
 }
 
-/// Whether the tagged-NFA JIT runs `nfa` in time linear in the input: its step
-/// program exists and repeats nothing without bound (see
-/// [`crate::nfa::tagged::has_unbounded_repetition`]).
+/// Whether a positive lookaround in `nfa` records capture groups.
 ///
-/// Also false when a lookaround sets a group. The generated code evaluates
-/// lookarounds without recording what they capture.
-///
-/// The JIT has no step program to run otherwise and declines the pattern, so
-/// answering false there changes nothing.
+/// The tagged-NFA JIT evaluates lookarounds without recording what they
+/// capture, so patterns where this is true stay on the interpreter.
 #[cfg(all(feature = "jit", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn tagged_jit_is_linear(nfa: &Nfa) -> bool {
+fn lookaround_sets_group(nfa: &Nfa) -> bool {
     use crate::nfa::NfaInstruction;
-    let sets_group = nfa.states.iter().any(|state| {
+    nfa.states.iter().any(|state| {
         matches!(
             &state.instruction,
             Some(NfaInstruction::PositiveLookahead(inner) | NfaInstruction::PositiveLookbehind(inner))
                 if inner.capture_count > 0
         )
-    });
-    if sets_group {
-        return false;
-    }
-    crate::nfa::tagged::StepExtractor::new(nfa)
-        .extract()
-        .is_some_and(|steps| !crate::nfa::tagged::has_unbounded_repetition(&steps))
+    })
 }
 
 /// Builds the tagged-NFA interpreter for `hir` from its already-compiled `nfa`.
@@ -1232,10 +1221,20 @@ fn tagged_jit_is_linear(nfa: &Nfa) -> bool {
 /// it constructs regardless. Captures are single-pass and native to the tagged
 /// engine, so no capture NFA is retained.
 fn compile_tagged_nfa_interp(hir: &Hir, nfa: Nfa) -> CompiledRegex {
+    let steps = crate::nfa::tagged::StepExtractor::new(&nfa).extract();
+    compile_tagged_nfa_interp_with_steps(hir, nfa, steps)
+}
+
+/// Like [`compile_tagged_nfa_interp`], reusing already-extracted pattern steps.
+fn compile_tagged_nfa_interp_with_steps(
+    hir: &Hir,
+    nfa: Nfa,
+    steps: Option<Vec<crate::nfa::tagged::PatternStep>>,
+) -> CompiledRegex {
     let literals = extract_literals(hir);
     let prefilter = Prefilter::from_literals(&literals);
     CompiledRegex {
-        inner: CompiledInner::TaggedNfaInterp(TaggedNfaEngine::new(nfa)),
+        inner: CompiledInner::TaggedNfaInterp(TaggedNfaEngine::with_steps(nfa, steps)),
         prefilter,
         prefix_offset: literals.prefix_offset,
         simple_eager_scan: false,
@@ -1607,8 +1606,13 @@ pub fn compile_with_jit(hir: &Hir) -> Result<CompiledRegex> {
         // The generated code retries every start with no budget on its work;
         // a program that repeats without bound stays on the metered
         // interpreter, which hands a runaway search to the PikeVM.
-        if !tagged_jit_is_linear(&nfa) {
-            return Ok(compile_tagged_nfa_interp(hir, nfa));
+        let steps = crate::nfa::tagged::StepExtractor::new(&nfa).extract();
+        if lookaround_sets_group(&nfa)
+            || !steps
+                .as_deref()
+                .is_some_and(|s| !crate::nfa::tagged::has_unbounded_repetition(s))
+        {
+            return Ok(compile_tagged_nfa_interp_with_steps(hir, nfa, steps));
         }
         match jit::compile_tagged_nfa(&nfa) {
             Ok(engine) => {
@@ -1628,7 +1632,7 @@ pub fn compile_with_jit(hir: &Hir) -> Result<CompiledRegex> {
             }
             Err(_) => {
                 // TaggedNfa JIT failed - fall back to TaggedNfa interpreter
-                return Ok(compile_tagged_nfa_interp(hir, nfa));
+                return Ok(compile_tagged_nfa_interp_with_steps(hir, nfa, steps));
             }
         }
     }
@@ -1702,8 +1706,13 @@ pub fn compile_with_jit(hir: &Hir) -> Result<CompiledRegex> {
         // The generated code retries every start with no budget on its work;
         // a program that repeats without bound stays on the metered
         // interpreter, which hands a runaway search to the PikeVM.
-        if !tagged_jit_is_linear(&nfa) {
-            return Ok(compile_tagged_nfa_interp(hir, nfa));
+        let steps = crate::nfa::tagged::StepExtractor::new(&nfa).extract();
+        if lookaround_sets_group(&nfa)
+            || !steps
+                .as_deref()
+                .is_some_and(|s| !crate::nfa::tagged::has_unbounded_repetition(s))
+        {
+            return Ok(compile_tagged_nfa_interp_with_steps(hir, nfa, steps));
         }
         match jit::compile_tagged_nfa(&nfa) {
             Ok(engine) => {
@@ -1724,7 +1733,7 @@ pub fn compile_with_jit(hir: &Hir) -> Result<CompiledRegex> {
             Err(_) => {
                 // TaggedNfa JIT failed (e.g., lookahead with captures not yet supported).
                 // Fall back to TaggedNfa interpreter which handles all cases correctly.
-                return Ok(compile_tagged_nfa_interp(hir, nfa));
+                return Ok(compile_tagged_nfa_interp_with_steps(hir, nfa, steps));
             }
         }
     }
